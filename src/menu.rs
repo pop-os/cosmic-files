@@ -207,10 +207,8 @@ pub fn context_menu(
                     children.push(menu::Item::Divider);
                     children.extend(action_items);
                 }
-                if selected_types.iter().any(|t| t.type_() == mime::IMAGE) {
-                    children.push(menu::Item::Divider);
-                    children.push(menu_item(fl!("set-as-wallpaper"), Action::SetAsWallpaper));
-                }
+                let can_set_wallpaper =
+                    selected == 1 && selected_types.iter().any(|t| t.type_() == mime::IMAGE);
                 children.push(menu::Item::Divider);
                 if selected_mount_point == 0 {
                     children.push(menu_item(fl!("rename"), Action::Rename));
@@ -247,9 +245,15 @@ pub fn context_menu(
                     children.push(menu::Item::Divider);
                     children.push(menu_item(fl!("delete-permanently"), Action::Delete));
                 } else {
-                    if matches!(tab.mode, tab::Mode::App) {
+                    let can_add_to_sidebar = matches!(tab.mode, tab::Mode::App);
+                    if can_add_to_sidebar || can_set_wallpaper {
                         children.push(menu::Item::Divider);
+                    }
+                    if can_add_to_sidebar {
                         children.push(menu_item(fl!("add-to-sidebar"), Action::AddToSidebar));
+                    }
+                    if can_set_wallpaper {
+                        children.push(menu_item(fl!("set-as-wallpaper"), Action::SetAsWallpaper));
                     }
                     children.push(menu::Item::Divider);
                     if tab.location.is_recents() {

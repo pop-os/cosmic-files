@@ -56,7 +56,7 @@ use tokio::sync::mpsc;
 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
 use wayland_client::{Proxy, protocol::wl_output::WlOutput};
 
-use cosmic_bg_config::{Entry, Source};
+use cosmic_bg_config::{DEFAULT_BACKGROUND, SAME_ON_ALL, Source};
 
 use crate::clipboard::{
     ClipboardCache, ClipboardCopy, ClipboardKind, ClipboardPaste, ClipboardPasteImage,
@@ -1661,6 +1661,30 @@ impl App {
             })
     }
 
+    fn set_wallpaper(path: PathBuf) -> Result<(), cosmic_config::Error> {
+        let context = cosmic_bg_config::context()?;
+        let mut entry = context.default_background();
+        entry.source = Source::Path(path.clone());
+
+        // Update the shared entry for this mode, preserving any per-display entries.
+        let update = context.0.transaction();
+        update.set(DEFAULT_BACKGROUND, entry)?;
+        update.set(SAME_ON_ALL, true)?;
+        update.commit()?;
+
+        let settings = cosmic_config::Config::new("com.system76.CosmicSettings.Wallpaper", 1)?;
+        let mut images: Vec<PathBuf> = match settings.get("custom-images") {
+            Ok(images) => images,
+            Err(err) if !err.is_err() => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if !images.contains(&path) {
+            images.push(path);
+            settings.set("custom-images", images)?;
+        }
+        Ok(())
+    }
+
     fn set_cut(&mut self, entity_opt: Option<Entity>) {
         let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
         if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
@@ -2997,23 +3021,10 @@ impl Application for App {
                 }
             }
             Message::SetAsWallpaper(entity_opt) => {
-                if let Some(path) = self.selected_paths(entity_opt).next() {
-                    if let Ok(context) = cosmic_bg_config::context() {
-                        let _ = context.set_same_on_all(true);
-                        let entry = Entry::new("all".into(), Source::Path(path.clone()));
-                        if let Ok(mut config) = cosmic_bg_config::Config::load(&context) {
-                            let _ = config.set_entry(&context, entry);
-                        }
-                    }
-                    // Register in cosmic-settings wallpaper config
-                    if let Ok(ctx) =
-                        cosmic_config::Config::new("com.system76.CosmicSettings.Wallpaper", 1)
-                        && let Ok(mut images) = ctx.get::<Vec<PathBuf>>("custom-images")
-                        && !images.contains(&path)
-                    {
-                        images.push(path);
-                        let _ = ctx.set("custom-images", images);
-                    }
+                if let Some(path) = self.selected_paths(entity_opt).next()
+                    && let Err(err) = Self::set_wallpaper(path)
+                {
+                    log::warn!("failed to update wallpaper settings: {err}");
                 }
             }
             Message::Delete(entity_opt) => {
