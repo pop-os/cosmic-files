@@ -5,7 +5,7 @@ use crate::scan::has_recents;
 use crate::trash::TrashItem;
 use cosmic::app::{self, Core, Task, context_drawer};
 use cosmic::core::Auto;
-use cosmic::cosmic_config::{self, ConfigSet};
+use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::core::SmolStr;
 use cosmic::iced::core::widget::operation::focusable::unfocus;
@@ -55,6 +55,8 @@ use std::{env, fmt, fs, io, process};
 use tokio::sync::mpsc;
 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
 use wayland_client::{Proxy, protocol::wl_output::WlOutput};
+
+use cosmic_bg_config::{DEFAULT_BACKGROUND, SAME_ON_ALL, Source};
 
 use crate::clipboard::{
     ClipboardCache, ClipboardCopy, ClipboardKind, ClipboardPaste, ClipboardPasteImage,
@@ -139,6 +141,7 @@ pub enum Action {
     CosmicSettingsDesktop,
     CosmicSettingsDisplays,
     CosmicSettingsWallpaper,
+    SetAsWallpaper,
     DesktopViewOptions,
     Delete,
     EditHistory,
@@ -212,6 +215,7 @@ impl Action {
             Self::CosmicSettingsDesktop => Message::CosmicSettings("desktop"),
             Self::CosmicSettingsDisplays => Message::CosmicSettings("displays"),
             Self::CosmicSettingsWallpaper => Message::CosmicSettings("wallpaper"),
+            Self::SetAsWallpaper => Message::SetAsWallpaper(entity_opt),
             Self::Delete => Message::Delete(entity_opt),
             Self::DesktopViewOptions => Message::DesktopViewOptions,
             Self::EditHistory => Message::ToggleContextPage(ContextPage::EditHistory),
@@ -436,6 +440,7 @@ pub enum Message {
     SearchInput(String),
     SetShowDetails(bool),
     SetShowRecents(bool),
+    SetAsWallpaper(Option<Entity>),
     SetTypeToSearch(TypeToSearch),
     SystemThemeModeChange,
     Size(window::Id, Size),
@@ -1654,6 +1659,30 @@ impl App {
                     .into_iter()
                     .filter_map(Location::into_path_opt)
             })
+    }
+
+    fn set_wallpaper(path: PathBuf) -> Result<(), cosmic_config::Error> {
+        let context = cosmic_bg_config::context()?;
+        let mut entry = context.default_background();
+        entry.source = Source::Path(path.clone());
+
+        // Update the shared entry for this mode, preserving any per-display entries.
+        let update = context.0.transaction();
+        update.set(DEFAULT_BACKGROUND, entry)?;
+        update.set(SAME_ON_ALL, true)?;
+        update.commit()?;
+
+        let settings = cosmic_config::Config::new("com.system76.CosmicSettings.Wallpaper", 1)?;
+        let mut images: Vec<PathBuf> = match settings.get("custom-images") {
+            Ok(images) => images,
+            Err(err) if !err.is_err() => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        if !images.contains(&path) {
+            images.push(path);
+            settings.set("custom-images", images)?;
+        }
+        Ok(())
     }
 
     fn set_cut(&mut self, entity_opt: Option<Entity>) {
@@ -2989,6 +3018,13 @@ impl Application for App {
                     Err(err) => {
                         log::warn!("failed to run cosmic-settings {arg}: {err}");
                     }
+                }
+            }
+            Message::SetAsWallpaper(entity_opt) => {
+                if let Some(path) = self.selected_paths(entity_opt).next()
+                    && let Err(err) = Self::set_wallpaper(path)
+                {
+                    log::warn!("failed to update wallpaper settings: {err}");
                 }
             }
             Message::Delete(entity_opt) => {
