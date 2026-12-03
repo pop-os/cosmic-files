@@ -87,7 +87,7 @@ pub struct Context {
     pool: Arc<RamSlabPool>,
     enable_read_ahead: bool,
     enable_small_file_batching: bool,
-    prefetched_small_files: HashMap<PathBuf, Vec<u8>>,
+    prefetched_small_files: HashMap<PathBuf, (Vec<u8>, Option<fs::Metadata>)>,
     controller: Controller,
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
@@ -250,16 +250,17 @@ impl Context {
 
         if self.enable_small_file_batching && self.pool.max_slabs() > 1 {
             let max_file_len = self.pool.chunk_size() as u64;
-            let batch_budget = self
-                .pool
-                .max_slabs()
-                .saturating_mul(self.pool.chunk_size())
-                .min(256 * 1024 * 1024);
+            let batch_budget = self.pool.max_slabs().saturating_mul(self.pool.chunk_size());
             let mut candidates = Vec::new();
             let mut queued_bytes = 0usize;
             for op in &ops {
-                if matches!(op.kind, OpKind::Copy)
-                    && !op.to.exists()
+                if matches!(
+                    op.kind,
+                    OpKind::Copy
+                        | OpKind::Move {
+                            cross_device_copy: true
+                        }
+                ) && !op.to.exists()
                     && let Ok(meta) = fs::metadata(&op.from)
                     && meta.is_file()
                     && meta.len() <= max_file_len
@@ -269,25 +270,24 @@ impl Context {
                         break;
                     }
                     queued_bytes = queued_bytes.saturating_add(len);
-                    candidates.push((op.from.clone(), len));
+                    candidates.push((op.from.clone(), len, meta));
                 }
             }
-            if candidates.len() > 1 {
-                if let Ok(prefetched) = compio::runtime::spawn_blocking(move || {
+            if candidates.len() > 1
+                && let Ok(prefetched) = compio::runtime::spawn_blocking(move || {
                     let mut map = HashMap::with_capacity(candidates.len());
-                    for (path, len) in candidates {
+                    for (path, len, meta) in candidates {
                         if let Ok(bytes) = fs::read(&path)
                             && bytes.len() <= len + 4096
                         {
-                            map.insert(path, bytes);
+                            map.insert(path, (bytes, Some(meta)));
                         }
                     }
                     map
                 })
                 .await
-                {
-                    self.prefetched_small_files = prefetched;
-                }
+            {
+                self.prefetched_small_files = prefetched;
             }
         }
 
@@ -613,6 +613,78 @@ impl Op {
             }
         }
 
+        if let Some((prefetched, metadata)) = ctx.prefetched_small_files.remove(&self.from) {
+            let mut to_file = match compio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&self.to)
+                .await
+            {
+                Ok(file) => file,
+                #[cfg(not(feature = "gvfs"))]
+                Err(why) => {
+                    return Err(why)
+                        .with_context(|| {
+                            format!("failed to open {} for writing", self.to.display())
+                        })
+                        .map_err(Into::into);
+                }
+                #[cfg(feature = "gvfs")]
+                Err(_why) => {
+                    return self
+                        .gio_file_copy(ctx, progress)
+                        .await
+                        .map(|()| OpResult::continue_with(None))
+                        .map_err(Into::into);
+                }
+            };
+
+            let count = prefetched.len();
+            progress.total_bytes = Some(count as u64);
+            if let Some(meta) = metadata.as_ref() {
+                let perm = meta.permissions();
+                let perm_op =
+                    AsyncifyFd::new(to_file.to_shared_fd(), move |file: &std::fs::File| {
+                        BufResult(file.set_permissions(perm).map(|_| 0), ())
+                    });
+                let BufResult(perm_res, _) = compio::runtime::submit(perm_op).await;
+                if let Err(why) = perm_res
+                    && !matches!(why.kind(), std::io::ErrorKind::Unsupported)
+                {
+                    tracing::warn!(?why, "failed to set permissions for {}", self.to.display());
+                }
+            }
+
+            if count > 0 {
+                let BufResult(result, _) = to_file.write_all_at(prefetched, 0).await;
+                if let Err(why) = result {
+                    _ = to_file.close().await;
+                    return Err(why).context("failed to write batched small file")?;
+                }
+                progress.current_bytes = count as u64;
+                (ctx.on_progress)(self, &progress);
+            }
+
+            if let Some(meta) = metadata.as_ref() {
+                let mut times = fs::FileTimes::new();
+                if let Ok(time) = meta.modified() {
+                    times = times.set_modified(time);
+                }
+                if let Ok(time) = meta.accessed() {
+                    times = times.set_accessed(time);
+                }
+                let op = AsyncifyFd::new(to_file.to_shared_fd(), move |file: &std::fs::File| {
+                    BufResult(file.set_times(times).map(|_| 0), ())
+                });
+                let BufResult(res, _) = compio::runtime::submit(op).await;
+                if let Err(why) = res {
+                    tracing::warn!(?why, "failed to set timestamps for {}", self.to.display());
+                }
+            }
+
+            return Ok(OpResult::continue_with(Some(to_file)));
+        }
+
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
                 compio::fs::OpenOptions::new()
@@ -669,18 +741,7 @@ impl Op {
         let transfer_start = Instant::now();
         let mut last_progress_update = Instant::now();
 
-        if let Some(prefetched) = ctx.prefetched_small_files.remove(&self.from) {
-            let count = prefetched.len();
-            if count > 0 {
-                let BufResult(result, _) = to_file.write_all_at(prefetched, 0).await;
-                if let Err(why) = result {
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    return Err(why).context("failed to write batched small file")?;
-                }
-                progress.current_bytes += count as u64;
-                (ctx.on_progress)(self, &progress);
-            }
-        } else if self.enable_read_ahead_pipeline(ctx, progress.total_bytes)
+        if self.enable_read_ahead_pipeline(ctx, progress.total_bytes)
             && tokio::runtime::Handle::try_current().is_ok()
         {
             let queue_depth = ctx.pool.max_slabs().clamp(2, 16);

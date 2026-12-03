@@ -604,9 +604,7 @@ pub enum DialogPage {
     },
     BulkRename {
         paths: Vec<PathBuf>,
-        find: String,
-        replace: String,
-        use_regex: bool,
+        rule: crate::bulk_rename::BulkRenameRule,
     },
     Replace {
         from: Box<Item>,
@@ -3330,20 +3328,8 @@ impl Application for App {
                             let to = parent.join(name);
                             tasks.push(self.operation(Operation::Rename { from, to }));
                         }
-                        DialogPage::BulkRename {
-                            paths,
-                            find,
-                            replace,
-                            use_regex,
-                        } => {
-                            let previews = crate::bulk_rename::preview_renames(
-                                &paths,
-                                &crate::bulk_rename::BulkRenameRule::FindReplace {
-                                    find,
-                                    replace,
-                                    use_regex,
-                                },
-                            );
+                        DialogPage::BulkRename { paths, rule } => {
+                            let previews = crate::bulk_rename::preview_renames(&paths, &rule);
                             for preview in previews {
                                 if !preview.conflict && preview.original != preview.target {
                                     tasks.push(self.operation(Operation::Rename {
@@ -4456,9 +4442,11 @@ impl Application for App {
                         return Task::batch([
                             self.dialog_pages.push_back(DialogPage::BulkRename {
                                 paths: selected.into_vec(),
-                                find: String::new(),
-                                replace: String::new(),
-                                use_regex: false,
+                                rule: crate::bulk_rename::BulkRenameRule::FindReplace {
+                                    find: String::new(),
+                                    replace: String::new(),
+                                    use_regex: false,
+                                },
                             }),
                             widget::text_input::focus(self.dialog_text_input.clone()),
                         ]);
@@ -6417,20 +6405,9 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
-            DialogPage::BulkRename {
-                paths,
-                find,
-                replace,
-                use_regex,
-            } => {
-                let previews = crate::bulk_rename::preview_renames(
-                    paths,
-                    &crate::bulk_rename::BulkRenameRule::FindReplace {
-                        find: find.clone(),
-                        replace: replace.clone(),
-                        use_regex: *use_regex,
-                    },
-                );
+            DialogPage::BulkRename { paths, rule } => {
+                use crate::bulk_rename::{BulkRenameRule, CaseMode};
+                let previews = crate::bulk_rename::preview_renames(paths, rule);
                 let has_conflict = previews.iter().any(|p| p.conflict);
                 let has_changes = previews.iter().any(|p| p.original != p.target);
                 let complete_maybe = if has_changes && !has_conflict {
@@ -6459,17 +6436,161 @@ impl Application for App {
                     preview_lines = preview_lines.push(widget::text::caption(line));
                 }
 
-                let paths_c1 = paths.clone();
-                let replace_c1 = replace.clone();
-                let use_regex_c1 = *use_regex;
+                let paths_m1 = paths.clone();
+                let paths_m2 = paths.clone();
+                let paths_m3 = paths.clone();
+                let mode_row = widget::row::with_children([
+                    widget::button::standard("Find & Replace")
+                        .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                            paths: paths_m1,
+                            rule: BulkRenameRule::FindReplace {
+                                find: String::new(),
+                                replace: String::new(),
+                                use_regex: false,
+                            },
+                        }))
+                        .into(),
+                    widget::button::standard("Numbering")
+                        .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                            paths: paths_m2,
+                            rule: BulkRenameRule::Numbering {
+                                prefix: String::from("item_"),
+                                start: 1,
+                                step: 1,
+                                pad: 3,
+                            },
+                        }))
+                        .into(),
+                    widget::button::standard("Case")
+                        .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                            paths: paths_m3,
+                            rule: BulkRenameRule::Case(CaseMode::Lower),
+                        }))
+                        .into(),
+                ])
+                .spacing(space_xxs);
 
-                let paths_c2 = paths.clone();
-                let find_c2 = find.clone();
-                let use_regex_c2 = *use_regex;
+                let mut controls = widget::column::with_capacity(5)
+                    .push(mode_row)
+                    .spacing(space_xxs);
 
-                let paths_c3 = paths.clone();
-                let find_c3 = find.clone();
-                let replace_c3 = replace.clone();
+                match rule {
+                    BulkRenameRule::FindReplace {
+                        find,
+                        replace,
+                        use_regex,
+                    } => {
+                        let paths_c1 = paths.clone();
+                        let replace_c1 = replace.clone();
+                        let use_regex_c1 = *use_regex;
+
+                        let paths_c2 = paths.clone();
+                        let find_c2 = find.clone();
+                        let use_regex_c2 = *use_regex;
+
+                        let paths_c3 = paths.clone();
+                        let find_c3 = find.clone();
+                        let replace_c3 = replace.clone();
+
+                        controls = controls
+                            .push(
+                                widget::text_input("Find", find)
+                                    .id(self.dialog_text_input.clone())
+                                    .on_input(move |new_find| {
+                                        Message::DialogUpdate(DialogPage::BulkRename {
+                                            paths: paths_c1.clone(),
+                                            rule: BulkRenameRule::FindReplace {
+                                                find: new_find,
+                                                replace: replace_c1.clone(),
+                                                use_regex: use_regex_c1,
+                                            },
+                                        })
+                                    }),
+                            )
+                            .push(widget::text_input("Replace with", replace).on_input(
+                                move |new_replace| {
+                                    Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: paths_c2.clone(),
+                                        rule: BulkRenameRule::FindReplace {
+                                            find: find_c2.clone(),
+                                            replace: new_replace,
+                                            use_regex: use_regex_c2,
+                                        },
+                                    })
+                                },
+                            ))
+                            .push(
+                                widget::toggler(*use_regex)
+                                    .label(String::from("Use regex"))
+                                    .on_toggle(move |new_regex| {
+                                        Message::DialogUpdate(DialogPage::BulkRename {
+                                            paths: paths_c3.clone(),
+                                            rule: BulkRenameRule::FindReplace {
+                                                find: find_c3.clone(),
+                                                replace: replace_c3.clone(),
+                                                use_regex: new_regex,
+                                            },
+                                        })
+                                    }),
+                            );
+                    }
+                    BulkRenameRule::Numbering {
+                        prefix,
+                        start,
+                        step,
+                        pad,
+                    } => {
+                        let paths_n = paths.clone();
+                        let start_n = *start;
+                        let step_n = *step;
+                        let pad_n = *pad;
+                        controls = controls.push(
+                            widget::text_input("Prefix", prefix)
+                                .id(self.dialog_text_input.clone())
+                                .on_input(move |new_prefix| {
+                                    Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: paths_n.clone(),
+                                        rule: BulkRenameRule::Numbering {
+                                            prefix: new_prefix,
+                                            start: start_n,
+                                            step: step_n,
+                                            pad: pad_n,
+                                        },
+                                    })
+                                }),
+                        );
+                    }
+                    BulkRenameRule::Case(_mode) => {
+                        let p1 = paths.clone();
+                        let p2 = paths.clone();
+                        let p3 = paths.clone();
+                        controls = controls.push(
+                            widget::row::with_children([
+                                widget::button::standard("lower")
+                                    .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: p1,
+                                        rule: BulkRenameRule::Case(CaseMode::Lower),
+                                    }))
+                                    .into(),
+                                widget::button::standard("UPPER")
+                                    .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: p2,
+                                        rule: BulkRenameRule::Case(CaseMode::Upper),
+                                    }))
+                                    .into(),
+                                widget::button::standard("Title")
+                                    .on_press(Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: p3,
+                                        rule: BulkRenameRule::Case(CaseMode::Title),
+                                    }))
+                                    .into(),
+                            ])
+                            .spacing(space_xxs),
+                        );
+                    }
+                }
+
+                controls = controls.push(preview_lines);
 
                 widget::dialog()
                     .title(format!("Bulk Rename ({} items)", paths.len()))
@@ -6480,44 +6601,7 @@ impl Application for App {
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
-                    .control(
-                        widget::column::with_children([
-                            widget::text_input("Find", find)
-                                .id(self.dialog_text_input.clone())
-                                .on_input(move |new_find| {
-                                    Message::DialogUpdate(DialogPage::BulkRename {
-                                        paths: paths_c1.clone(),
-                                        find: new_find,
-                                        replace: replace_c1.clone(),
-                                        use_regex: use_regex_c1,
-                                    })
-                                })
-                                .into(),
-                            widget::text_input("Replace with", replace)
-                                .on_input(move |new_replace| {
-                                    Message::DialogUpdate(DialogPage::BulkRename {
-                                        paths: paths_c2.clone(),
-                                        find: find_c2.clone(),
-                                        replace: new_replace,
-                                        use_regex: use_regex_c2,
-                                    })
-                                })
-                                .into(),
-                            widget::toggler(*use_regex)
-                                .label(String::from("Use regex"))
-                                .on_toggle(move |new_regex| {
-                                    Message::DialogUpdate(DialogPage::BulkRename {
-                                        paths: paths_c3.clone(),
-                                        find: find_c3.clone(),
-                                        replace: replace_c3.clone(),
-                                        use_regex: new_regex,
-                                    })
-                                })
-                                .into(),
-                            preview_lines.into(),
-                        ])
-                        .spacing(space_xxs),
-                    )
+                    .control(controls)
             }
             DialogPage::RenameItem {
                 from,

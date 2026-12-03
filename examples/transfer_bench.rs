@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,21 +11,49 @@ use cosmic_files::operation::{Controller, Operation};
 use tokio::sync::Mutex as TokioMutex;
 
 fn main() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let src_dir = temp.path().join("src");
-    let dst_legacy = temp.path().join("dst_legacy");
-    let dst_pipelined = temp.path().join("dst_pipelined");
+    let args: Vec<String> = std::env::args().collect();
+    let hdd_root = args
+        .windows(2)
+        .find(|w| w[0] == "--hdd")
+        .map(|w| PathBuf::from(&w[1]));
+    let size_mb: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--size-mb")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(128);
+    let small_count: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--small-count")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(500);
+
+    let nvme_temp = tempfile::tempdir().expect("nvme tempdir");
+    let dst_base = match &hdd_root {
+        Some(root) => {
+            let p = root.join(".cosmic_files_bench_tmp");
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("mkdir hdd bench");
+            p
+        }
+        None => nvme_temp.path().to_path_buf(),
+    };
+
+    let src_dir = nvme_temp.path().join("src");
+    let dst_legacy = dst_base.join("dst_legacy");
+    let dst_pipelined = dst_base.join("dst_pipelined");
     fs::create_dir_all(&src_dir).expect("mkdir src");
     fs::create_dir_all(&dst_legacy).expect("mkdir dst_legacy");
     fs::create_dir_all(&dst_pipelined).expect("mkdir dst_pipelined");
 
-    // 128 MiB test file
-    let file_size_mb = 128usize;
-    let src_file = src_dir.join("payload_128m.bin");
+    println!("Benchmarking {size_mb} MiB large file + {small_count}x4K small files");
+    println!("Source:      {}", src_dir.display());
+    println!("Destination: {}", dst_base.display());
+
+    let src_file = src_dir.join("payload.bin");
     {
         let mut f = fs::File::create(&src_file).expect("create payload");
         let block = vec![0x5Au8; 1024 * 1024];
-        for _ in 0..file_size_mb {
+        for _ in 0..size_mb {
             f.write_all(&block).expect("write payload");
         }
         f.sync_all().expect("sync payload");
@@ -47,7 +76,7 @@ fn main() {
     };
 
     let pipelined_cfg = TransferCacheConfig {
-        ram_budget_mb: 512,
+        ram_budget_mb: 8192,
         chunk_size_kb: 4096,
         enable_read_ahead: true,
         enable_small_file_batching: true,
@@ -78,38 +107,37 @@ fn main() {
         .expect("pipelined copy");
         let pipe_dt = t1.elapsed();
 
-        let legacy_mbps = file_size_mb as f64 / legacy_dt.as_secs_f64();
-        let pipe_mbps = file_size_mb as f64 / pipe_dt.as_secs_f64();
+        let legacy_mbps = size_mb as f64 / legacy_dt.as_secs_f64();
+        let pipe_mbps = size_mb as f64 / pipe_dt.as_secs_f64();
         println!(
-            "Legacy 128 KiB:    {:.2} ms ({:.1} MB/s)",
-            legacy_dt.as_secs_f64() * 1000.0,
+            "Legacy 128 KiB ({size_mb} MiB):    {:.2} s ({:.1} MB/s)",
+            legacy_dt.as_secs_f64(),
             legacy_mbps
         );
         println!(
-            "Pipelined 4 MiB:   {:.2} ms ({:.1} MB/s)",
-            pipe_dt.as_secs_f64() * 1000.0,
+            "Pipelined 4 MiB ({size_mb} MiB):   {:.2} s ({:.1} MB/s)",
+            pipe_dt.as_secs_f64(),
             pipe_mbps
         );
         assert_eq!(
-            fs::read(dst_legacy.join("payload_128m.bin")).unwrap().len(),
-            file_size_mb * 1024 * 1024
+            fs::metadata(dst_legacy.join("payload.bin")).unwrap().len(),
+            (size_mb as u64) * 1024 * 1024
         );
         assert_eq!(
-            fs::read(dst_pipelined.join("payload_128m.bin"))
+            fs::metadata(dst_pipelined.join("payload.bin"))
                 .unwrap()
                 .len(),
-            file_size_mb * 1024 * 1024
+            (size_mb as u64) * 1024 * 1024
         );
 
-        // 500 small files (4 KiB each) batch benchmark
-        let small_src = temp.path().join("small_src");
-        let small_dst_legacy = temp.path().join("small_dst_legacy");
-        let small_dst_batched = temp.path().join("small_dst_batched");
+        let small_src = nvme_temp.path().join("small_src");
+        let small_dst_legacy = dst_base.join("small_dst_legacy");
+        let small_dst_batched = dst_base.join("small_dst_batched");
         fs::create_dir_all(&small_src).expect("mkdir small_src");
         fs::create_dir_all(&small_dst_legacy).expect("mkdir small_dst_legacy");
         fs::create_dir_all(&small_dst_batched).expect("mkdir small_dst_batched");
         let small_buf = vec![0x33u8; 4096];
-        for i in 0..500 {
+        for i in 0..small_count {
             fs::write(small_src.join(format!("f_{i:04}.bin")), &small_buf).expect("write small");
         }
 
@@ -134,12 +162,16 @@ fn main() {
         let small_batched_dt = ts1.elapsed();
 
         println!(
-            "Small 500x4K Legacy:  {:.2} ms",
+            "Small {small_count}x4K Legacy:  {:.2} ms",
             small_legacy_dt.as_secs_f64() * 1000.0
         );
         println!(
-            "Small 500x4K Batched: {:.2} ms",
+            "Small {small_count}x4K Batched: {:.2} ms",
             small_batched_dt.as_secs_f64() * 1000.0
         );
     });
+
+    if hdd_root.is_some() {
+        let _ = fs::remove_dir_all(&dst_base);
+    }
 }

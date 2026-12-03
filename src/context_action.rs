@@ -104,17 +104,14 @@ pub fn parse_nemo_action(contents: &str) -> Option<ContextActionPreset> {
             match key {
                 "Name" if name.is_none() => name = Some(val.to_string()),
                 "Exec" => exec = Some(val.to_string()),
-                "Selection" => {
-                    selection = match val.to_ascii_lowercase().as_str() {
-                        "s" | "m" | "any" => ContextActionSelection::Any,
-                        "none" => ContextActionSelection::Any,
-                        _ => ContextActionSelection::Any,
-                    };
-                }
-                "Extensions"
-                    if val.eq_ignore_ascii_case("dir;") || val.eq_ignore_ascii_case("dir") =>
-                {
-                    selection = ContextActionSelection::Folders;
+                "Extensions" => {
+                    if val.eq_ignore_ascii_case("dir;") || val.eq_ignore_ascii_case("dir") {
+                        selection = ContextActionSelection::Folders;
+                    } else if val.eq_ignore_ascii_case("nodirs;")
+                        || val.eq_ignore_ascii_case("nodirs")
+                    {
+                        selection = ContextActionSelection::Files;
+                    }
                 }
                 _ => {}
             }
