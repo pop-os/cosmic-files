@@ -28,6 +28,14 @@ fn main() {
         .unwrap_or(500);
 
     let nvme_temp = tempfile::tempdir().expect("nvme tempdir");
+    struct BenchCleanup(Option<PathBuf>);
+    impl Drop for BenchCleanup {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
     let dst_base = match &hdd_root {
         Some(root) => {
             let p = root.join(".cosmic_files_bench_tmp");
@@ -37,6 +45,7 @@ fn main() {
         }
         None => nvme_temp.path().to_path_buf(),
     };
+    let _hdd_cleanup = BenchCleanup(hdd_root.as_ref().map(|_| dst_base.clone()));
 
     let src_dir = nvme_temp.path().join("src");
     let dst_legacy = dst_base.join("dst_legacy");
@@ -208,8 +217,4 @@ fn main() {
             small_batched_dt.as_secs_f64() * 1000.0
         );
     });
-
-    if hdd_root.is_some() {
-        let _ = fs::remove_dir_all(&dst_base);
-    }
 }
