@@ -216,5 +216,79 @@ fn main() {
             "Small {small_count}x4K Batched: {:.2} ms",
             small_batched_dt.as_secs_f64() * 1000.0
         );
+
+        // Real-world mixed random file sizes (512 B .. 64 MiB)
+        let mixed_src = nvme_temp.path().join("mixed_src");
+        let mixed_dst_legacy = dst_base.join("mixed_dst_legacy");
+        let mixed_dst_pipe = dst_base.join("mixed_dst_pipe");
+        fs::create_dir_all(&mixed_src).expect("mkdir mixed_src");
+        fs::create_dir_all(&mixed_dst_legacy).expect("mkdir mixed_dst_legacy");
+        fs::create_dir_all(&mixed_dst_pipe).expect("mkdir mixed_dst_pipe");
+
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut total_mixed_bytes = 0u64;
+        let mixed_count = 300usize;
+        let pattern = vec![0xA5u8; 1024 * 1024];
+        for i in 0..mixed_count {
+            let r = next_u64() % 100;
+            let len: usize = if r < 70 {
+                // 70% small files: 512 B .. 128 KiB
+                512 + (next_u64() as usize % (128 * 1024))
+            } else if r < 95 {
+                // 25% medium files: 256 KiB .. 8 MiB
+                256 * 1024 + (next_u64() as usize % (8 * 1024 * 1024))
+            } else {
+                // 5% large files: 16 MiB .. 64 MiB
+                16 * 1024 * 1024 + (next_u64() as usize % (48 * 1024 * 1024))
+            };
+            total_mixed_bytes += len as u64;
+            let mut f =
+                fs::File::create(mixed_src.join(format!("mix_{i:04}.dat"))).expect("create mixed");
+            let mut rem = len;
+            while rem > 0 {
+                let n = rem.min(pattern.len());
+                f.write_all(&pattern[..n]).expect("write mixed");
+                rem -= n;
+            }
+        }
+        let mixed_mb = total_mixed_bytes as f64 / (1024.0 * 1024.0);
+
+        let tm0 = Instant::now();
+        Operation::Copy {
+            paths: vec![mixed_src.clone()],
+            to: mixed_dst_legacy,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), legacy_cfg)
+        .await
+        .expect("mixed legacy");
+        let mixed_legacy_dt = tm0.elapsed();
+
+        let tm1 = Instant::now();
+        Operation::Copy {
+            paths: vec![mixed_src],
+            to: mixed_dst_pipe,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), pipelined_cfg)
+        .await
+        .expect("mixed pipelined");
+        let mixed_pipe_dt = tm1.elapsed();
+
+        println!(
+            "Mixed {mixed_count} files ({mixed_mb:.1} MiB) Legacy:    {:.2} s ({:.1} MB/s)",
+            mixed_legacy_dt.as_secs_f64(),
+            mixed_mb / mixed_legacy_dt.as_secs_f64()
+        );
+        println!(
+            "Mixed {mixed_count} files ({mixed_mb:.1} MiB) Pipelined: {:.2} s ({:.1} MB/s)",
+            mixed_pipe_dt.as_secs_f64(),
+            mixed_mb / mixed_pipe_dt.as_secs_f64()
+        );
     });
 }
