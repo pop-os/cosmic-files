@@ -1,0 +1,37 @@
+{
+  "app": "oxide-embed",
+  "kind": "project-memory",
+  "project_id": "01a23a20-8c28-75fa-87dd-6d59e0930577",
+  "project_name": "cosmic-files",
+  "schema_version": 1,
+  "min_supported_schema_version": 1,
+  "created_by": {
+    "oxide_embed_version": "0.7.0",
+    "timestamp": "2026-12-03T04:19:01.288655146Z"
+  },
+  "updated_by": {
+    "oxide_embed_version": "0.7.0",
+    "timestamp": "2026-12-03T04:19:01.288688391Z"
+  },
+  "storage": {
+    "engine": "surrealdb",
+    "mode": "embedded",
+    "path": "project.db"
+  },
+  "embedding": {
+    "model": "qwen3-embedding-0.6b",
+    "file": "model.safetensors",
+    "dimension": 1024,
+    "quantization": "f32",
+    "pooling": "Mean",
+    "normalized": true,
+    "vector_set_id": "45e362eebb0a24d0d099c3402ff07b1439db4592fca0756efc9cbc347b10574f"
+  },
+  "features": {
+    "tree_sitter": true,
+    "symbol_graph": false,
+    "token_stats": true,
+    "secrets_scan": false,
+    "egress_scan": false
+  }
+}
