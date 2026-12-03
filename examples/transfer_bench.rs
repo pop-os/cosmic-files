@@ -76,7 +76,7 @@ fn main() {
     };
 
     let pipelined_cfg = TransferCacheConfig {
-        ram_budget_mb: 8192,
+        ram_budget_mb: 4096,
         chunk_size_kb: 4096,
         enable_read_ahead: true,
         enable_small_file_batching: true,
@@ -110,14 +110,52 @@ fn main() {
         let legacy_mbps = size_mb as f64 / legacy_dt.as_secs_f64();
         let pipe_mbps = size_mb as f64 / pipe_dt.as_secs_f64();
         println!(
-            "Legacy 128 KiB ({size_mb} MiB):    {:.2} s ({:.1} MB/s)",
+            "Write Legacy 128 KiB ({size_mb} MiB):    {:.2} s ({:.1} MB/s)",
             legacy_dt.as_secs_f64(),
             legacy_mbps
         );
         println!(
-            "Pipelined 4 MiB ({size_mb} MiB):   {:.2} s ({:.1} MB/s)",
+            "Write Pipelined 4 GiB ({size_mb} MiB):   {:.2} s ({:.1} MB/s)",
             pipe_dt.as_secs_f64(),
             pipe_mbps
+        );
+
+        // Read benchmark: WD HDD -> NVMe /tmp
+        let read_dst_legacy = nvme_temp.path().join("read_dst_legacy");
+        let read_dst_pipelined = nvme_temp.path().join("read_dst_pipelined");
+        fs::create_dir_all(&read_dst_legacy).expect("mkdir read_dst_legacy");
+        fs::create_dir_all(&read_dst_pipelined).expect("mkdir read_dst_pipelined");
+        let hdd_src = dst_pipelined.join("payload.bin");
+
+        let tr0 = Instant::now();
+        Operation::Copy {
+            paths: vec![hdd_src.clone()],
+            to: read_dst_legacy,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), legacy_cfg)
+        .await
+        .expect("read legacy copy");
+        let read_legacy_dt = tr0.elapsed();
+
+        let tr1 = Instant::now();
+        Operation::Copy {
+            paths: vec![hdd_src],
+            to: read_dst_pipelined,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), pipelined_cfg)
+        .await
+        .expect("read pipelined copy");
+        let read_pipe_dt = tr1.elapsed();
+
+        println!(
+            "Read Legacy 128 KiB ({size_mb} MiB):     {:.2} s ({:.1} MB/s)",
+            read_legacy_dt.as_secs_f64(),
+            size_mb as f64 / read_legacy_dt.as_secs_f64()
+        );
+        println!(
+            "Read Pipelined 4 GiB ({size_mb} MiB):    {:.2} s ({:.1} MB/s)",
+            read_pipe_dt.as_secs_f64(),
+            size_mb as f64 / read_pipe_dt.as_secs_f64()
         );
         assert_eq!(
             fs::metadata(dst_legacy.join("payload.bin")).unwrap().len(),

@@ -744,7 +744,7 @@ impl Op {
         if self.enable_read_ahead_pipeline(ctx, progress.total_bytes)
             && tokio::runtime::Handle::try_current().is_ok()
         {
-            let queue_depth = ctx.pool.max_slabs().clamp(2, 16);
+            let queue_depth = ctx.pool.max_slabs().clamp(2, 1024);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<
                 Result<(super::RamSlab, usize, u64), std::io::Error>,
             >(queue_depth);
