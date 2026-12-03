@@ -3,6 +3,9 @@
 
 use super::{Controller, OperationSelection, RamSlabPool, ReplaceResult, copy_unique_path};
 use crate::config::TransferCacheConfig;
+use crate::operation::transfer_engine::{
+    RESUMABLE_THRESHOLD_BYTES, SpeedSmoother, TransferCheckpoint, system_time_nanos,
+};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
@@ -737,9 +740,26 @@ impl Op {
             }
         }
 
-        // Prevent spamming the progress callbacks.
-        let transfer_start = Instant::now();
+        // Prevent spamming the progress callbacks; smooth speed via EMA.
+        let mut smoother = SpeedSmoother::new();
         let mut last_progress_update = Instant::now();
+        let src_len = progress.total_bytes.unwrap_or(0);
+        let src_mtime_nanos = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_nanos)
+            .unwrap_or(0);
+        let resumable = src_len >= RESUMABLE_THRESHOLD_BYTES;
+        let resume_offset = if resumable {
+            TransferCheckpoint::load_valid(&self.to, src_len, src_mtime_nanos)
+                .map(|cp| cp.completed_bytes)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if resume_offset > 0 {
+            progress.current_bytes = resume_offset;
+        }
 
         if self.enable_read_ahead_pipeline(ctx, progress.total_bytes)
             && tokio::runtime::Handle::try_current().is_ok()
@@ -755,7 +775,7 @@ impl Op {
             // Run the source reader on a dedicated Tokio blocking thread so it executes
             // in parallel with the destination writer on another OS thread.
             let reader_handle = tokio::task::spawn_blocking(move || {
-                use std::io::Read;
+                use std::io::{Read, Seek, SeekFrom};
                 let mut file = match fs::File::open(&from_path) {
                     Ok(f) => f,
                     Err(why) => {
@@ -763,7 +783,13 @@ impl Op {
                         return;
                     }
                 };
-                let mut pos = 0u64;
+                let mut pos = resume_offset;
+                if pos > 0
+                    && let Err(why) = file.seek(SeekFrom::Start(pos))
+                {
+                    let _ = tx.blocking_send(Err(why));
+                    return;
+                }
                 loop {
                     if controller.check_fast().is_err() {
                         break;
@@ -853,10 +879,17 @@ impl Op {
                 let current = Instant::now();
                 if current.duration_since(last_progress_update).as_millis() > 49 {
                     last_progress_update = current;
-                    let elapsed = current.duration_since(transfer_start).as_secs_f64();
-                    if elapsed > 0.05 {
-                        ctx.controller
-                            .set_speed_bps((progress.current_bytes as f64 / elapsed) as u64);
+                    let bps = smoother.update(progress.current_bytes);
+                    if bps > 0 {
+                        ctx.controller.set_speed_bps(bps);
+                    }
+                    if resumable {
+                        let _ = TransferCheckpoint {
+                            src_len,
+                            src_mtime_nanos,
+                            completed_bytes: progress.current_bytes,
+                        }
+                        .save(&self.to);
                     }
                     (ctx.on_progress)(self, &progress);
 
@@ -875,6 +908,9 @@ impl Op {
             }
 
             _ = reader_handle.await;
+            if resumable {
+                TransferCheckpoint::cleanup_state_only(&self.to);
+            }
         } else {
             // Legacy single-buffer sequential fallback (ram_budget_mb == 0 or read-ahead disabled).
             // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
@@ -941,10 +977,17 @@ impl Op {
                 let current = Instant::now();
                 if current.duration_since(last_progress_update).as_millis() > 49 {
                     last_progress_update = current;
-                    let elapsed = current.duration_since(transfer_start).as_secs_f64();
-                    if elapsed > 0.05 {
-                        ctx.controller
-                            .set_speed_bps((progress.current_bytes as f64 / elapsed) as u64);
+                    let bps = smoother.update(progress.current_bytes);
+                    if bps > 0 {
+                        ctx.controller.set_speed_bps(bps);
+                    }
+                    if resumable {
+                        let _ = TransferCheckpoint {
+                            src_len,
+                            src_mtime_nanos,
+                            completed_bytes: progress.current_bytes,
+                        }
+                        .save(&self.to);
                     }
                     (ctx.on_progress)(self, &progress);
 

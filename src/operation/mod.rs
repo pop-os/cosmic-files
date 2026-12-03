@@ -24,6 +24,7 @@ pub use self::controller::{Controller, ControllerState};
 pub mod controller;
 pub use self::scheduler::DEVICE_SCHEDULER;
 pub mod scheduler;
+pub mod transfer_engine;
 
 pub use notifiers::*;
 mod notifiers;
