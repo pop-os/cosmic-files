@@ -6428,13 +6428,11 @@ impl Application for App {
                 }
 
                 let paths_c1 = paths.clone();
-                let find_c1 = find.clone();
                 let replace_c1 = replace.clone();
                 let use_regex_c1 = *use_regex;
 
                 let paths_c2 = paths.clone();
                 let find_c2 = find.clone();
-                let replace_c2 = replace.clone();
                 let use_regex_c2 = *use_regex;
 
                 let paths_c3 = paths.clone();
