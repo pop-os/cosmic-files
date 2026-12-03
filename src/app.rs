@@ -12,6 +12,7 @@ use cosmic::iced::core::widget::operation::focusable::unfocus;
 use cosmic::iced::futures::{self, SinkExt};
 use cosmic::iced::keyboard::key::Physical;
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
+use cosmic::iced::mouse::ScrollDelta;
 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
 use cosmic::iced::platform_specific::shell::wayland::commands::overlap_notify::overlap_notify;
 use cosmic::iced::runtime::{clipboard, task};
@@ -458,9 +459,12 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     ToggleFoldersFirst,
     ToggleShowHidden,
+    HistoryNext,
+    HistoryPrevious,
     Undo(usize),
     UndoTrash(widget::ToastId, Arc<[PathBuf]>),
     UndoTrashStart(Vec<TrashItem>),
+    WheelScroll(ScrollDelta),
     WindowClose,
     WindowCloseRequested(window::Id),
     WindowMaximize(window::Id, bool),
@@ -771,6 +775,8 @@ pub struct App {
     auto_scroll_speed: Option<i16>,
     file_dialog_opt: Option<Dialog<Message>>,
     clipboard_cache: ClipboardCache,
+    last_scroll_timestamp: Instant,
+    last_scroll_delta: ScrollDelta,
 }
 
 impl App {
@@ -2437,6 +2443,8 @@ impl Application for App {
             clipboard_cache: ClipboardCache::Empty,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             layer_sizes: FxHashMap::default(),
+            last_scroll_timestamp: Instant::now(),
+            last_scroll_delta: ScrollDelta::Pixels { x: 0.0, y: 0.0 },
         };
 
         let mut commands = vec![app.update_config(), app.update(Message::CheckClipboard)];
@@ -3325,6 +3333,18 @@ impl Application for App {
                 if let Some(dialog) = &mut self.file_dialog_opt {
                     return dialog.update(dialog_message);
                 }
+            }
+            Message::HistoryNext => {
+                return cosmic::task::message(Message::TabMessage(
+                    Some(self.tab_model.active()),
+                    tab::Message::GoNext,
+                ));
+            }
+            Message::HistoryPrevious => {
+                return cosmic::task::message(Message::TabMessage(
+                    Some(self.tab_model.active()),
+                    tab::Message::GoPrevious,
+                ));
             }
             Message::Key(window_id, modifiers, key, physical_key, text) => {
                 #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -4763,9 +4783,10 @@ impl Application for App {
                             for path in &*recently_trashed {
                                 for item in &items {
                                     if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path {
-                                            paths.push(entry.clone());
-                                        }
+                                        && &entry.original_path == path
+                                    {
+                                        paths.push(entry.clone());
+                                    }
                                 }
                             }
                         }
@@ -4779,6 +4800,39 @@ impl Application for App {
             }
             Message::UndoTrashStart(items) => {
                 return self.operation(Operation::Restore { items });
+            }
+            Message::WheelScroll(scroll_delta) => {
+                if self.dialog_pages.pages.len() > 0 || self.windows.len() > 0 {
+                    return cosmic::task::none();
+                }
+                let timestamp = Instant::now();
+                let (x, y) = match scroll_delta {
+                    ScrollDelta::Pixels { x, y } => (x, y),
+                    ScrollDelta::Lines { x, y } => (x, y),
+                };
+                let (last_x, _last_y) = match self.last_scroll_delta {
+                    ScrollDelta::Pixels { x, y } => (x, y),
+                    ScrollDelta::Lines { x, y } => (x, y),
+                };
+                if x.abs() < y.abs() {
+                    return cosmic::task::none();
+                }
+                if (timestamp - self.last_scroll_timestamp > Duration::from_millis(100) && x > 0.0)
+                    || (x > 0.0 && last_x < 0.0)
+                {
+                    self.last_scroll_timestamp = timestamp;
+                    self.last_scroll_delta = scroll_delta;
+                    return cosmic::task::message(Message::HistoryPrevious);
+                }
+                if (timestamp - self.last_scroll_timestamp > Duration::from_millis(100) && x < 0.0)
+                    || (x < 0.0 && last_x > 0.0)
+                {
+                    self.last_scroll_timestamp = timestamp;
+                    self.last_scroll_delta = scroll_delta;
+                    return cosmic::task::message(Message::HistoryNext);
+                }
+                self.last_scroll_timestamp = timestamp;
+                self.last_scroll_delta = scroll_delta;
             }
             Message::WindowClose => {
                 if let Some(window_id) = self.core.main_window_id() {
@@ -6619,6 +6673,14 @@ impl Application for App {
                 Event::Mouse(mouse::Event::ButtonPressed(button)) => match status {
                     event::Status::Ignored => Some(Message::Mouse(window_id, button)),
                     event::Status::Captured => None,
+                },
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) => match delta {
+                    ScrollDelta::Pixels { x, .. } => match x {
+                        x if x > 10.0 => Some(Message::WheelScroll(delta)),
+                        x if x < -10.0 => Some(Message::WheelScroll(delta)),
+                        _ => None,
+                    },
+                    _ => None,
                 },
                 Event::Keyboard(KeyEvent::KeyPressed {
                     key,
