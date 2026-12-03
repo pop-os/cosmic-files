@@ -1534,4 +1534,46 @@ mod tests {
 
         Ok(())
     }
+
+    #[compio::test]
+    async fn small_file_ram_batch_copy_preserves_contents() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fs = tempfile::tempdir()?;
+        let src_dir = fs.path().join("src_batch");
+        let dst_dir = fs.path().join("dst_batch");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&dst_dir)?;
+
+        for i in 0..16 {
+            let content = format!("payload-{i:02}-data");
+            fs::write(src_dir.join(format!("item_{i:02}.txt")), content)?;
+        }
+
+        let (tx, _rx) = mpsc::channel(4);
+        let cache_cfg = crate::config::TransferCacheConfig {
+            ram_budget_mb: 64,
+            chunk_size_kb: 256,
+            enable_read_ahead: true,
+            enable_small_file_batching: true,
+        };
+        Operation::Copy {
+            paths: vec![src_dir],
+            to: dst_dir.clone(),
+        }
+        .perform_with_cache(
+            &sync::Mutex::new(tx).into(),
+            Controller::default(),
+            cache_cfg,
+        )
+        .await?;
+
+        for i in 0..16 {
+            let expected = format!("payload-{i:02}-data");
+            let actual =
+                fs::read_to_string(dst_dir.join("src_batch").join(format!("item_{i:02}.txt")))?;
+            assert_eq!(actual, expected);
+        }
+
+        Ok(())
+    }
 }

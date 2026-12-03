@@ -100,5 +100,46 @@ fn main() {
                 .len(),
             file_size_mb * 1024 * 1024
         );
+
+        // 500 small files (4 KiB each) batch benchmark
+        let small_src = temp.path().join("small_src");
+        let small_dst_legacy = temp.path().join("small_dst_legacy");
+        let small_dst_batched = temp.path().join("small_dst_batched");
+        fs::create_dir_all(&small_src).expect("mkdir small_src");
+        fs::create_dir_all(&small_dst_legacy).expect("mkdir small_dst_legacy");
+        fs::create_dir_all(&small_dst_batched).expect("mkdir small_dst_batched");
+        let small_buf = vec![0x33u8; 4096];
+        for i in 0..500 {
+            fs::write(small_src.join(format!("f_{i:04}.bin")), &small_buf).expect("write small");
+        }
+
+        let ts0 = Instant::now();
+        Operation::Copy {
+            paths: vec![small_src.clone()],
+            to: small_dst_legacy,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), legacy_cfg)
+        .await
+        .expect("legacy small copy");
+        let small_legacy_dt = ts0.elapsed();
+
+        let ts1 = Instant::now();
+        Operation::Copy {
+            paths: vec![small_src],
+            to: small_dst_batched,
+        }
+        .perform_with_cache(&msg_tx, Controller::default(), pipelined_cfg)
+        .await
+        .expect("batched small copy");
+        let small_batched_dt = ts1.elapsed();
+
+        println!(
+            "Small 500x4K Legacy:  {:.2} ms",
+            small_legacy_dt.as_secs_f64() * 1000.0
+        );
+        println!(
+            "Small 500x4K Batched: {:.2} ms",
+            small_batched_dt.as_secs_f64() * 1000.0
+        );
     });
 }

@@ -190,6 +190,7 @@ pub enum Action {
     TabViewGrid,
     TabViewList,
     ToggleSplitView,
+    SwitchPane,
     CopyToOppositePane,
     MoveToOppositePane,
     ToggleFoldersFirst,
@@ -273,6 +274,7 @@ impl Action {
             Self::TabViewGrid => Message::TabView(entity_opt, tab::View::Grid),
             Self::TabViewList => Message::TabView(entity_opt, tab::View::List),
             Self::ToggleSplitView => Message::ToggleSplitView,
+            Self::SwitchPane => Message::SwitchPane,
             Self::CopyToOppositePane => Message::CopyToOppositePane,
             Self::MoveToOppositePane => Message::MoveToOppositePane,
             Self::ToggleFoldersFirst => Message::ToggleFoldersFirst,
@@ -471,6 +473,7 @@ pub enum Message {
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSplitView,
+    SwitchPane,
     CopyToOppositePane,
     MoveToOppositePane,
     Undo(usize),
@@ -743,6 +746,7 @@ pub struct App {
     tab_model: segmented_button::Model<segmented_button::SingleSelect>,
     split_view: bool,
     secondary_tab: Option<Entity>,
+    nemo_actions: Vec<crate::config::ContextActionPreset>,
     combined_context_actions: Vec<crate::config::ContextActionPreset>,
     config_handler: Option<cosmic_config::Config>,
     state_handler: Option<cosmic_config::Config>,
@@ -1692,6 +1696,13 @@ impl App {
     }
 
     fn update_config(&mut self) -> Task<Message> {
+        self.combined_context_actions = self
+            .config
+            .context_actions
+            .iter()
+            .chain(self.nemo_actions.iter())
+            .cloned()
+            .collect();
         self.update_nav_model();
         // Tabs are collected first to placate the borrowck
         let tabs: Box<[_]> = self.tab_model.iter().collect();
@@ -2460,6 +2471,7 @@ impl Application for App {
             tab_model: segmented_button::ModelBuilder::default().build(),
             split_view: false,
             secondary_tab: None,
+            nemo_actions,
             combined_context_actions,
             config_handler: flags.config_handler,
             state_handler: flags.state_handler,
@@ -3243,7 +3255,7 @@ impl Application for App {
                             }));
                         }
                         DialogPage::RunContextAction { action, paths } => {
-                            context_action::run(&self.config.context_actions, action, &paths);
+                            context_action::run(&self.combined_context_actions, action, &paths);
                         }
                         DialogPage::OpenWith {
                             path,
@@ -4574,6 +4586,10 @@ impl Application for App {
             }
             Message::TabActivate(entity) => {
                 let mut tasks = vec![];
+                let prev_active = self.tab_model.active();
+                if self.split_view && self.secondary_tab == Some(entity) && prev_active != entity {
+                    self.secondary_tab = Some(prev_active);
+                }
 
                 // Activate new tab
                 self.tab_model.activate(entity);
@@ -4651,6 +4667,15 @@ impl Application for App {
 
                 // Remove item
                 self.tab_model.remove(entity);
+                if self.secondary_tab == Some(entity) {
+                    self.secondary_tab = self
+                        .tab_model
+                        .iter()
+                        .find(|&e| e != self.tab_model.active());
+                    if self.secondary_tab.is_none() {
+                        self.split_view = false;
+                    }
+                }
 
                 tasks.push(self.update_watcher());
 
@@ -4693,6 +4718,14 @@ impl Application for App {
                     }
                 } else {
                     self.secondary_tab = None;
+                }
+            }
+            Message::SwitchPane => {
+                if self.split_view
+                    && let Some(sec_entity) = self.secondary_tab
+                    && sec_entity != self.tab_model.active()
+                {
+                    return self.update(Message::TabActivate(sec_entity));
                 }
             }
             Message::CopyToOppositePane => {
@@ -4812,7 +4845,7 @@ impl Application for App {
                         }
                         tab::Command::RunContextAction(action) => {
                             let paths: Box<[_]> = self.selected_paths(Some(entity)).collect();
-                            if let Some(preset) = self.config.context_actions.get(action) {
+                            if let Some(preset) = self.combined_context_actions.get(action) {
                                 if preset.confirm {
                                     commands.push(self.push_dialog(
                                         DialogPage::RunContextAction { action, paths },
@@ -4820,7 +4853,7 @@ impl Application for App {
                                     ));
                                 } else {
                                     context_action::run(
-                                        &self.config.context_actions,
+                                        &self.combined_context_actions,
                                         action,
                                         &paths,
                                     );
@@ -5337,7 +5370,7 @@ impl Application for App {
                         .cloned()
                     {
                         let paths = vec![path];
-                        if let Some(preset) = self.config.context_actions.get(action) {
+                        if let Some(preset) = self.combined_context_actions.get(action) {
                             if preset.confirm {
                                 return self.push_dialog(
                                     DialogPage::RunContextAction {
@@ -5347,7 +5380,7 @@ impl Application for App {
                                     Some(CONFIRM_CONTEXT_ACTION_BUTTON_ID.clone()),
                                 );
                             }
-                            context_action::run(&self.config.context_actions, action, &paths);
+                            context_action::run(&self.combined_context_actions, action, &paths);
                         } else {
                             log::warn!("invalid context action index `{action}`");
                         }
@@ -6157,8 +6190,7 @@ impl Application for App {
             }
             DialogPage::RunContextAction { action, paths } => {
                 let name = self
-                    .config
-                    .context_actions
+                    .combined_context_actions
                     .get(*action)
                     .map_or_else(|| fl!("context-action"), |preset| preset.name.clone());
 
