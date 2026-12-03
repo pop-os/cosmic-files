@@ -198,6 +198,87 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct TransferCacheConfig {
+    /// User-configured RAM budget in MiB for file transfer buffering/caching (`0` = legacy 128 KiB mode).
+    pub ram_budget_mb: u32,
+    /// Per-I/O chunk size in KiB (clamped between 128 KiB and 16384 KiB).
+    pub chunk_size_kb: u32,
+    /// Overlap source reads with destination writes using a bounded slab ring.
+    pub enable_read_ahead: bool,
+    /// Batch small files into RAM from the source drive before flushing to the destination.
+    pub enable_small_file_batching: bool,
+}
+
+impl Default for TransferCacheConfig {
+    fn default() -> Self {
+        Self {
+            ram_budget_mb: 256,
+            chunk_size_kb: 2048,
+            enable_read_ahead: true,
+            enable_small_file_batching: true,
+        }
+    }
+}
+
+impl TransferCacheConfig {
+    pub const LEGACY_CHUNK_BYTES: usize = 128 * 1024;
+    pub const MIN_CHUNK_KB: u32 = 128;
+    pub const MAX_CHUNK_KB: u32 = 16 * 1024;
+
+    /// Returns an upper bound in MiB equal to 80% of `MemAvailable` on Linux (up to 64 GiB),
+    /// or `None` if unavailable.
+    pub fn max_safe_ram_mb() -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    let safe_mb = (kb / 1024) * 4 / 5;
+                    return Some(safe_mb.clamp(64, 65_536) as u32);
+                }
+            }
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Effective RAM budget in bytes, clamped to `min(ram_budget_mb, 50% MemAvailable)`.
+    /// Returns `0` when `ram_budget_mb == 0` (legacy 128 KiB mode).
+    pub fn effective_ram_budget_bytes(&self) -> usize {
+        if self.ram_budget_mb == 0 {
+            return 0;
+        }
+        let capped_mb = match Self::max_safe_ram_mb() {
+            Some(safe_max) => self.ram_budget_mb.min(safe_max),
+            None => self.ram_budget_mb,
+        };
+        (capped_mb as usize).saturating_mul(1024 * 1024)
+    }
+
+    /// Effective per-I/O chunk size in bytes.
+    pub fn effective_chunk_size_bytes(&self) -> usize {
+        if self.ram_budget_mb == 0 {
+            return Self::LEGACY_CHUNK_BYTES;
+        }
+        let chunk_kb = self
+            .chunk_size_kb
+            .clamp(Self::MIN_CHUNK_KB, Self::MAX_CHUNK_KB);
+        let chunk_bytes = (chunk_kb as usize).saturating_mul(1024);
+        let budget = self.effective_ram_budget_bytes();
+        if budget > 0 {
+            chunk_bytes.min(budget.max(Self::LEGACY_CHUNK_BYTES))
+        } else {
+            Self::LEGACY_CHUNK_BYTES
+        }
+    }
+}
+
 #[derive(Clone, CosmicConfigEntry, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -211,6 +292,7 @@ pub struct Config {
     pub show_recents: bool,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
+    pub transfer_cache: TransferCacheConfig,
 }
 
 impl Config {
@@ -275,6 +357,7 @@ impl Default for Config {
             show_recents: true,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
+            transfer_cache: TransferCacheConfig::default(),
         }
     }
 }

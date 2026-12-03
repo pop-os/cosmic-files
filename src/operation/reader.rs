@@ -28,12 +28,20 @@ impl OpReader {
 
 impl io::Read for OpReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        cosmic::iced::futures::executor::block_on(async {
-            self.controller
-                .check()
-                .await
-                .map_err(|s| io::Error::other(OperationError::from_state(s, &self.controller)))
-        })?;
+        if let Err(state) = self.controller.check_fast() {
+            return Err(io::Error::other(OperationError::from_state(
+                state,
+                &self.controller,
+            )));
+        }
+        if self.controller.is_paused() {
+            cosmic::iced::futures::executor::block_on(async {
+                self.controller
+                    .check()
+                    .await
+                    .map_err(|s| io::Error::other(OperationError::from_state(s, &self.controller)))
+            })?;
+        }
 
         let count = self.file.read(buf)?;
         self.current += count as u64;

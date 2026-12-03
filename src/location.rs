@@ -191,7 +191,19 @@ impl Location {
             Self::Desktop(path, display, desktop_config) => {
                 scan_desktop(path, display, *desktop_config, sizes)
             }
-            Self::Path(path) => scan_path(path, sizes),
+            Self::Path(path) => {
+                if let Ok(mut cache) = crate::scan::cache::DIR_CACHE.lock()
+                    && let Some(cached) = cache.get(path, sizes)
+                {
+                    cached
+                } else {
+                    let scanned = scan_path(path, sizes);
+                    if let Ok(mut cache) = crate::scan::cache::DIR_CACHE.lock() {
+                        cache.insert(path.clone(), sizes, scanned.clone());
+                    }
+                    scanned
+                }
+            }
             Self::Search(..) => {
                 // Search is done incrementally
                 Vec::new()

@@ -772,28 +772,33 @@ impl Mounter for Gvfs {
                     move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
                         MounterMessage,
                     >| async move {
-                        command_tx.send(Cmd::Rescan).unwrap();
+                        let _ = command_tx.send(Cmd::Rescan);
                         while let Some(event) = event_rx.recv().await {
-                            match event {
-                                Event::Changed => command_tx.send(Cmd::Rescan).unwrap(),
+                            let res = match event {
+                                Event::Changed => {
+                                    let _ = command_tx.send(Cmd::Rescan);
+                                    Ok(())
+                                }
                                 Event::Items(items) => {
-                                    output.send(MounterMessage::Items(items)).await.unwrap();
+                                    output.send(MounterMessage::Items(items)).await
                                 }
-                                Event::MountResult(item, res) => output
-                                    .send(MounterMessage::MountResult(item, res))
-                                    .await
-                                    .unwrap(),
-                                Event::NetworkAuth(uri, auth, auth_tx) => output
-                                    .send(MounterMessage::NetworkAuth(uri, auth, auth_tx))
-                                    .await
-                                    .unwrap(),
-                                Event::NetworkResult(uri, res) => output
-                                    .send(MounterMessage::NetworkResult(uri, res))
-                                    .await
-                                    .unwrap(),
+                                Event::MountResult(item, res) => {
+                                    output.send(MounterMessage::MountResult(item, res)).await
+                                }
+                                Event::NetworkAuth(uri, auth, auth_tx) => {
+                                    output
+                                        .send(MounterMessage::NetworkAuth(uri, auth, auth_tx))
+                                        .await
+                                }
+                                Event::NetworkResult(uri, res) => {
+                                    output.send(MounterMessage::NetworkResult(uri, res)).await
+                                }
                                 Event::TrashChanged => {
-                                    output.send(MounterMessage::TrashChanged).await.unwrap()
+                                    output.send(MounterMessage::TrashChanged).await
                                 }
+                            };
+                            if res.is_err() {
+                                break;
                             }
                         }
                         pending().await

@@ -1,3 +1,4 @@
+pub mod cache;
 mod desktop;
 mod network;
 mod path;

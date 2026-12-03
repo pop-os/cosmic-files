@@ -396,3 +396,14 @@ sort-newest-first = Newest first
 sort-oldest-first = Oldest first
 sort-smallest-to-largest = Smallest to largest
 sort-largest-to-smallest = Largest to smallest
+
+## Transfer Cache
+transfer-cache = Transfer cache
+transfer-ram-budget = RAM buffer budget
+transfer-ram-budget-value = { $mb } MiB
+transfer-ram-budget-legacy = Legacy (128 KiB)
+transfer-read-ahead = Pipelined read-ahead
+transfer-small-file-batching = Batch small files in RAM
+
+## Root Access
+open-as-root = Open as root

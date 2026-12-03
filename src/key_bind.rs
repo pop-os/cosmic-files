@@ -28,6 +28,9 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
     bind!([], Key::Named(Named::ArrowRight), ItemRight);
     bind!([], Key::Named(Named::ArrowUp), ItemUp);
     bind!([], Key::Named(Named::F5), Reload);
+    bind!([], Key::Named(Named::F3), ToggleSplitView);
+    bind!([Shift], Key::Named(Named::F5), CopyToOppositePane);
+    bind!([], Key::Named(Named::F6), MoveToOppositePane);
     bind!([], Key::Named(Named::Home), SelectFirst);
     bind!([], Key::Named(Named::End), SelectLast);
     bind!([], Key::Named(Named::PageDown), ItemPageDown);

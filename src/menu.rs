@@ -187,6 +187,9 @@ pub fn context_menu(
                     if selected_dir == 1 {
                         children.push(menu_item(fl!("open-in-terminal"), Action::OpenTerminal));
                     }
+                    if !selected_trash_only {
+                        children.push(menu_item(fl!("open-as-root"), Action::OpenAsRoot));
+                    }
                 }
                 if tab.location.is_recents() || matches!(tab.location, Location::Search(..)) {
                     children.push(menu_item(
@@ -275,6 +278,9 @@ pub fn context_menu(
                     children.push(menu_item(fl!("new-folder"), Action::NewFolder));
                     children.push(menu_item(fl!("new-file"), Action::NewFile));
                     children.push(menu_item(fl!("open-in-terminal"), Action::OpenTerminal));
+                    if tab.location.path_opt().is_some() {
+                        children.push(menu_item(fl!("open-as-root"), Action::OpenAsRoot));
+                    }
                     children.push(menu::Item::Divider);
                 }
 

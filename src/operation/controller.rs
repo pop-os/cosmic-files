@@ -1,7 +1,7 @@
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicU16};
+use std::sync::atomic::{self, AtomicU16, AtomicU64};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
@@ -17,6 +17,7 @@ pub enum ControllerState {
 struct ControllerInner {
     state: AtomicU16,
     progress: AtomicF32,
+    speed_bps: AtomicU64,
     notify: Notify,
 }
 
@@ -33,6 +34,7 @@ impl Default for Controller {
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
                 progress: AtomicF32::new(0.0),
+                speed_bps: AtomicU64::new(0),
                 notify: Notify::new(),
             }),
         }
@@ -42,6 +44,7 @@ impl Default for Controller {
 impl Controller {
     pub async fn check(&self) -> Result<(), ControllerState> {
         loop {
+            let notified = self.inner.notify.notified();
             match self.state() {
                 ControllerState::Cancelled => return Err(ControllerState::Cancelled),
                 ControllerState::Failed => return Err(ControllerState::Failed),
@@ -49,7 +52,16 @@ impl Controller {
                 ControllerState::Running => return Ok(()),
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
+        }
+    }
+
+    /// Fast synchronous check that avoids entering an async executor when not paused.
+    pub fn check_fast(&self) -> Result<(), ControllerState> {
+        match self.state() {
+            ControllerState::Cancelled => Err(ControllerState::Cancelled),
+            ControllerState::Failed => Err(ControllerState::Failed),
+            ControllerState::Paused | ControllerState::Running => Ok(()),
         }
     }
 
@@ -63,15 +75,23 @@ impl Controller {
             .swap(progress, atomic::Ordering::Relaxed);
     }
 
+    pub fn speed_bps(&self) -> u64 {
+        self.inner.speed_bps.load(atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_speed_bps(&self, bps: u64) {
+        self.inner.speed_bps.store(bps, atomic::Ordering::Relaxed);
+    }
+
     pub fn state(&self) -> ControllerState {
-        ControllerState::try_from(self.inner.state.load(atomic::Ordering::Relaxed))
+        ControllerState::try_from(self.inner.state.load(atomic::Ordering::Acquire))
             .unwrap_or(ControllerState::Failed)
     }
 
     pub fn set_state(&self, state: ControllerState) {
         self.inner
             .state
-            .store(state.into(), atomic::Ordering::Relaxed);
+            .store(state.into(), atomic::Ordering::Release);
         self.inner.notify.notify_waiters();
     }
 
@@ -100,11 +120,12 @@ impl Controller {
     /// Use this to pause futures.
     pub async fn until_paused(&self) {
         loop {
+            let notified = self.inner.notify.notified();
             if matches!(self.state(), ControllerState::Paused) {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -113,6 +134,7 @@ impl Controller {
     /// Use this to resume futures.
     pub async fn until_unpaused(&self) {
         loop {
+            let notified = self.inner.notify.notified();
             if !matches!(
                 self.state(),
                 ControllerState::Paused | ControllerState::Cancelled | ControllerState::Failed
@@ -120,13 +142,23 @@ impl Controller {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
     pub fn unpause(&self) {
-        if !self.is_cancelled() | !self.is_failed() {
-            self.set_state(ControllerState::Running);
+        if self
+            .inner
+            .state
+            .compare_exchange(
+                ControllerState::Paused.into(),
+                ControllerState::Running.into(),
+                atomic::Ordering::Release,
+                atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.inner.notify.notify_waiters();
         }
     }
 }
@@ -146,5 +178,29 @@ impl Drop for Controller {
         if self.primary && self.state() != ControllerState::Failed {
             self.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpause_does_not_resurrect_cancelled_or_failed() {
+        let c = Controller::default();
+        c.cancel();
+        c.unpause();
+        assert_eq!(c.state(), ControllerState::Cancelled);
+
+        let c2 = Controller::default();
+        c2.set_state(ControllerState::Failed);
+        c2.unpause();
+        assert_eq!(c2.state(), ControllerState::Failed);
+
+        let c3 = Controller::default();
+        c3.pause();
+        assert_eq!(c3.state(), ControllerState::Paused);
+        c3.unpause();
+        assert_eq!(c3.state(), ControllerState::Running);
     }
 }
