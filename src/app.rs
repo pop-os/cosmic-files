@@ -453,6 +453,7 @@ pub enum Message {
         Vec<Item>,
         Option<Vec<PathBuf>>,
     ),
+    TabRescanFailed(Entity, Location),
     TabView(Option<Entity>, tab::View),
     TimeConfigChange(TimeConfig),
     ToggleContextPage(ContextPage),
@@ -668,6 +669,53 @@ pub struct FavoriteIndex(usize);
 
 pub struct MounterData(MounterKey, MounterItem);
 
+/// Merges the rescans of a location asked for while one is running
+#[derive(Default)]
+struct TabScans(FxHashMap<Entity, TabScan>);
+
+struct TabScan {
+    location: Location,
+    queued: Option<Option<Vec<PathBuf>>>,
+}
+
+impl TabScans {
+    fn start(
+        &mut self,
+        entity: Entity,
+        location: &Location,
+        selection_paths: Option<Vec<PathBuf>>,
+    ) -> Option<Option<Vec<PathBuf>>> {
+        if let Some(scan) = self.0.get_mut(&entity)
+            && scan.location == *location
+        {
+            let queued = scan.queued.get_or_insert(None);
+            if selection_paths.is_some() {
+                *queued = selection_paths;
+            }
+            return None;
+        }
+        self.0.insert(
+            entity,
+            TabScan {
+                location: location.clone(),
+                queued: None,
+            },
+        );
+        Some(selection_paths)
+    }
+
+    fn finish(&mut self, entity: Entity, location: &Location) -> Option<Option<Vec<PathBuf>>> {
+        if self
+            .0
+            .get(&entity)
+            .is_none_or(|scan| scan.location != *location)
+        {
+            return None;
+        }
+        self.0.remove(&entity)?.queued
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum WindowKind {
     Desktop(Entity),
@@ -771,6 +819,7 @@ pub struct App {
     auto_scroll_speed: Option<i16>,
     file_dialog_opt: Option<Dialog<Message>>,
     clipboard_cache: ClipboardCache,
+    tab_scans: TabScans,
 }
 
 impl App {
@@ -1490,6 +1539,10 @@ impl App {
         location: Location,
         selection_paths: Option<Vec<PathBuf>>,
     ) -> Task<Message> {
+        let Some(selection_paths) = self.tab_scans.start(entity, &location, selection_paths) else {
+            return Task::none();
+        };
+
         log::info!("rescan_tab {entity:?} {location:?} {selection_paths:?}");
         let icon_sizes = self.config.tab.icon_sizes;
         let mounter_items = self.mounter_items.clone();
@@ -1523,10 +1576,17 @@ impl App {
                 }
                 Err(err) => {
                     log::warn!("failed to rescan: {err}");
-                    cosmic::action::none()
+                    cosmic::action::app(Message::TabRescanFailed(entity, location))
                 }
             }
         })
+    }
+
+    fn finish_tab_scan(&mut self, entity: Entity, location: &Location) -> Task<Message> {
+        match self.tab_scans.finish(entity, location) {
+            Some(selection_paths) => self.rescan_tab(entity, location.clone(), selection_paths),
+            None => Task::none(),
+        }
     }
 
     fn rescan_trash(&mut self) -> Task<Message> {
@@ -2437,6 +2497,7 @@ impl Application for App {
             auto_scroll_speed: None,
             file_dialog_opt: None,
             clipboard_cache: ClipboardCache::Empty,
+            tab_scans: TabScans::default(),
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             layer_sizes: FxHashMap::default(),
         };
@@ -4618,6 +4679,7 @@ impl Application for App {
                 return self.open_tab(location, true, None);
             }
             Message::TabRescan(entity, mut location, parent_item_opt, items, selection_paths) => {
+                let next_scan = self.finish_tab_scan(entity, &location);
                 location = location.normalize();
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
                     tab.location = tab.location.normalize();
@@ -4635,7 +4697,8 @@ impl Application for App {
                         tab.sort_name = sort.0;
                         tab.sort_direction = sort.1;
 
-                        let mut tasks = Vec::with_capacity(2);
+                        let mut tasks = Vec::with_capacity(3);
+                        tasks.push(next_scan);
 
                         if let Some(selection_paths) = selection_paths {
                             tab.select_paths(selection_paths);
@@ -4660,6 +4723,10 @@ impl Application for App {
                         return Task::batch(tasks);
                     }
                 }
+                return next_scan;
+            }
+            Message::TabRescanFailed(entity, location) => {
+                return self.finish_tab_scan(entity, &location);
             }
             Message::TabView(entity_opt, view) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
