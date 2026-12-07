@@ -1,91 +1,66 @@
 #[cfg(feature = "desktop")]
 use cosmic::desktop::fde::{DesktopEntry, get_languages_from_env};
-use cosmic::{
-    Apply, Element, cosmic_theme, font,
-    iced::core::{mouse::ScrollDelta, widget::tree},
-    iced::{
-        Alignment, Border, Color, ContentFit, Length, Point, Rectangle, Size, Subscription, Vector,
-        advanced::{
-            graphics,
-            text::{self, Paragraph},
-        },
-        alignment::Vertical,
-        clipboard::dnd::DndAction,
-        futures::{self, SinkExt},
-        keyboard::Modifiers,
-        padding, stream,
-        widget::{
-            rule,
-            scrollable::{self, AbsoluteOffset, Viewport},
-            stack,
-        },
-        window,
-    },
-    theme,
-    widget::{
-        self, DndDestination, DndSource, Id, RcElementWrapper, Widget,
-        menu::{action::MenuAction, key_bind::KeyBind},
-        space,
-    },
+use cosmic::iced::advanced::graphics;
+use cosmic::iced::advanced::text::{self, Paragraph};
+use cosmic::iced::alignment::Vertical;
+use cosmic::iced::clipboard::dnd::DndAction;
+use cosmic::iced::core::mouse::ScrollDelta;
+use cosmic::iced::core::widget::tree;
+use cosmic::iced::futures::{self, SinkExt};
+use cosmic::iced::keyboard::Modifiers;
+use cosmic::iced::widget::scrollable::{self, AbsoluteOffset, Viewport};
+use cosmic::iced::widget::{rule, stack};
+use cosmic::iced::{
+    Alignment, Border, Color, ContentFit, Length, Point, Rectangle, Size, Subscription, Vector,
+    padding, stream, window,
 };
+use cosmic::widget::menu::action::MenuAction;
+use cosmic::widget::menu::key_bind::KeyBind;
+use cosmic::widget::{self, DndDestination, DndSource, Id, RcElementWrapper, Widget, space};
+use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
-use icu::{
-    datetime::{
-        DateTimeFormatter, DateTimeFormatterPreferences, fieldsets, input::DateTime,
-        options::TimePrecision,
-    },
-    locale::preferences::extensions::unicode::keywords::HourCycle,
-};
-use image::{DynamicImage, ImageReader};
-use jiff_icu::ConvertFrom;
+use icu::datetime::{DateTimeFormatter, fieldsets};
 use mime_guess::{Mime, mime};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error;
+use std::fmt;
+use std::fs::{self, File};
+use std::hash::Hash;
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::{
-    borrow::Cow,
-    cell::Cell,
-    cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BTreeSet, HashMap},
-    error::Error,
-    fmt::{self, Display},
-    fs::{self, File, Metadata},
-    hash::Hash,
-    io::{BufRead, BufReader},
-    path::{self, Path, PathBuf},
-    sync::{Arc, LazyLock, RwLock, atomic},
-    time::{Duration, Instant, SystemTime},
-};
-use tempfile::NamedTempFile;
+use std::path::{self, Path, PathBuf};
+use std::sync::{Arc, LazyLock, RwLock, atomic};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
-use trash::{TrashItem, TrashItemMetadata, TrashItemSize};
 use walkdir::WalkDir;
 
-use crate::{
-    FxOrderMap,
-    app::{Action, PreviewItem, PreviewKind},
-    clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste},
-    config::{
-        ContextActionPreset, DesktopConfig, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig,
-        ThumbCfg,
-    },
-    dialog::DialogKind,
-    fl,
-    large_image::{
-        LargeImageManager, decode_large_image, exceeds_memory_limit, should_use_dedicated_worker,
-        should_use_tiling,
-    },
-    localize::{LANGUAGE_SORTER, LOCALE},
-    menu, mime_app,
-    mime_icon::{mime_for_path, mime_icon},
-    mounter::MOUNTERS,
-    mouse_area,
-    operation::{Controller, OperationError},
-    thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize},
-    thumbnailer::thumbnailer,
-    trash::{Trash, TrashExt},
+use crate::app::{Action, PreviewItem, PreviewKind};
+use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
+use crate::config::{
+    ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
 };
+use crate::dialog::DialogKind;
+use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
+use crate::item::{
+    ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, SearchItem,
+    folder_name, item_from_path, item_from_search_item,
+};
+use crate::large_image::{
+    LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
+};
+use crate::localize::LANGUAGE_SORTER;
+use crate::location::{EditLocation, Location, SearchLocation};
+use crate::operation::{Controller, OperationError};
+use crate::scan::scan_search;
+use crate::trash::TrashItemSize;
+use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
 
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
 pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
@@ -94,7 +69,7 @@ pub const TYPE_SELECT_TIMEOUT: Duration = Duration::from_millis(1000);
 const MAX_SEARCH_LATENCY: Duration = Duration::from_millis(20);
 const MAX_SEARCH_RESULTS: usize = 200;
 //TODO: configurable thumbnail size?
-const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
+pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
 
 // Thumbnail generation semaphore - limits parallel thumbnail workers
 // Uses 4 workers for balanced throughput and memory usage
@@ -110,59 +85,6 @@ pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptio
             )
         }))
     });
-
-static MODE_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
-    vec![
-        // Mode 0
-        fl!("none"),
-        // Mode 1
-        fl!("execute-only"),
-        // Mode 2
-        fl!("write-only"),
-        // Mode 3
-        fl!("write-execute"),
-        // Mode 4
-        fl!("read-only"),
-        // Mode 5
-        fl!("read-execute"),
-        // Mode 6
-        fl!("read-write"),
-        // Mode 7
-        fl!("read-write-execute"),
-    ]
-});
-
-static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(|| {
-    let mut special_dirs = FxHashMap::default();
-    if let Some(dir) = dirs::document_dir() {
-        special_dirs.insert(dir, "folder-documents");
-    }
-    if let Some(dir) = dirs::download_dir() {
-        special_dirs.insert(dir, "folder-download");
-    }
-    if let Some(dir) = dirs::audio_dir() {
-        special_dirs.insert(dir, "folder-music");
-    }
-    if let Some(dir) = dirs::picture_dir() {
-        special_dirs.insert(dir, "folder-pictures");
-    }
-    if let Some(dir) = dirs::public_dir() {
-        special_dirs.insert(dir, "folder-publicshare");
-    }
-    if let Some(dir) = dirs::template_dir() {
-        special_dirs.insert(dir, "folder-templates");
-    }
-    if let Some(dir) = dirs::video_dir() {
-        special_dirs.insert(dir, "folder-videos");
-    }
-    if let Some(dir) = dirs::desktop_dir() {
-        special_dirs.insert(dir, "user-desktop");
-    }
-    if let Some(dir) = dirs::home_dir() {
-        special_dirs.insert(dir, "user-home");
-    }
-    special_dirs
-});
 
 fn button_appearance(
     theme: &theme::Theme,
@@ -194,7 +116,9 @@ fn button_appearance(
             appearance.icon_color = Some(Color::from(cosmic.on_bg_component_color()));
             appearance.text_color = Some(Color::from(cosmic.on_bg_component_color()));
             if cut {
-                appearance.text_color = Some(Color::from(cosmic.background.component.on_disabled));
+                appearance.text_color = Some(Color::from(
+                    cosmic.background(theme.transparent).component.on_disabled,
+                ));
             } else {
                 appearance.text_color = Some(Color::from(cosmic.on_bg_component_color()));
             }
@@ -205,12 +129,16 @@ fn button_appearance(
         appearance.background = Some(Color::from(cosmic.bg_color()).into());
         appearance.icon_color = Some(Color::from(cosmic.on_bg_color()));
         if cut {
-            appearance.text_color = Some(Color::from(cosmic.background.component.disabled));
+            appearance.text_color = Some(Color::from(
+                cosmic.background(theme.transparent).component.disabled,
+            ));
         } else {
             appearance.text_color = Some(Color::from(cosmic.on_bg_color()));
         }
     } else if cut {
-        appearance.text_color = Some(Color::from(cosmic.background.component.on_disabled));
+        appearance.text_color = Some(Color::from(
+            cosmic.background(theme.transparent).component.on_disabled,
+        ));
     }
     if focused && accent {
         appearance.outline_width = 1.0;
@@ -287,19 +215,38 @@ fn button_style(
     }
 }
 
-pub fn folder_icon(path: &PathBuf, icon_size: u16) -> widget::icon::Handle {
-    widget::icon::from_name(SPECIAL_DIRS.get(path).map_or("folder", |x| *x))
-        .size(icon_size)
-        .handle()
+pub static MODE_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    vec![
+        // Mode 0
+        fl!("none"),
+        // Mode 1
+        fl!("execute-only"),
+        // Mode 2
+        fl!("write-only"),
+        // Mode 3
+        fl!("write-execute"),
+        // Mode 4
+        fl!("read-only"),
+        // Mode 5
+        fl!("read-execute"),
+        // Mode 6
+        fl!("read-write"),
+        // Mode 7
+        fl!("read-write-execute"),
+    ]
+});
+
+pub const MODE_SHIFT_USER: u32 = 6;
+pub const MODE_SHIFT_GROUP: u32 = 3;
+pub const MODE_SHIFT_OTHER: u32 = 0;
+
+pub const fn get_mode_part(mode: u32, shift: u32) -> u32 {
+    (mode >> shift) & 0o7
 }
 
-pub fn folder_icon_symbolic(path: &PathBuf, icon_size: u16) -> widget::icon::Handle {
-    widget::icon::from_name(format!(
-        "{}-symbolic",
-        SPECIAL_DIRS.get(path).map_or("folder", |x| *x)
-    ))
-    .size(icon_size)
-    .handle()
+pub fn set_mode_part(mode: u32, shift: u32, bits: u32) -> u32 {
+    assert!(bits <= 0o7);
+    (mode & !(0o7 << shift)) | (bits << shift)
 }
 
 //TODO: replace with Path::has_trailing_sep when stable
@@ -352,259 +299,6 @@ fn tab_complete(path: &Path) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
     Ok(completions)
 }
 
-//TODO: translate, add more levels?
-fn format_size(size: u64) -> String {
-    const KB: u64 = 1000;
-    const MB: u64 = 1000 * KB;
-    const GB: u64 = 1000 * MB;
-    const TB: u64 = 1000 * GB;
-
-    if size >= TB {
-        format!("{:.1} TB", size as f64 / TB as f64)
-    } else if size >= GB {
-        format!("{:.1} GB", size as f64 / GB as f64)
-    } else if size >= MB {
-        format!("{:.1} MB", size as f64 / MB as f64)
-    } else if size >= KB {
-        format!("{:.1} KB", size as f64 / KB as f64)
-    } else {
-        format!("{size} B")
-    }
-}
-
-const MODE_SHIFT_USER: u32 = 6;
-const MODE_SHIFT_GROUP: u32 = 3;
-const MODE_SHIFT_OTHER: u32 = 0;
-
-const fn get_mode_part(mode: u32, shift: u32) -> u32 {
-    (mode >> shift) & 0o7
-}
-
-fn set_mode_part(mode: u32, shift: u32, bits: u32) -> u32 {
-    assert!(bits <= 0o7);
-    (mode & !(0o7 << shift)) | (bits << shift)
-}
-
-fn date_time_formatter(military_time: bool) -> DateTimeFormatter<fieldsets::YMDT> {
-    let mut prefs = DateTimeFormatterPreferences::from(LOCALE.clone());
-    prefs.hour_cycle = Some(if military_time {
-        HourCycle::H23
-    } else {
-        HourCycle::H12
-    });
-
-    let mut fs = fieldsets::YMDT::medium();
-    fs = fs.with_time_precision(TimePrecision::Minute);
-
-    DateTimeFormatter::try_new(prefs, fs).expect("failed to create DateTimeFormatter")
-}
-
-fn time_formatter(military_time: bool) -> DateTimeFormatter<fieldsets::T> {
-    let mut prefs = DateTimeFormatterPreferences::from(LOCALE.clone());
-    prefs.hour_cycle = Some(if military_time {
-        HourCycle::H23
-    } else {
-        HourCycle::H12
-    });
-
-    let mut fs = fieldsets::T::medium();
-    fs = fs.with_time_precision(TimePrecision::Minute);
-
-    DateTimeFormatter::try_new(prefs, fs).expect("failed to create DateTimeFormatter")
-}
-
-struct FormatTime<'a> {
-    pub time: SystemTime,
-    pub date_time_formatter: &'a DateTimeFormatter<fieldsets::YMDT>,
-    pub time_formatter: &'a DateTimeFormatter<fieldsets::T>,
-}
-
-impl<'a> FormatTime<'a> {
-    fn from_secs(
-        secs: i64,
-        date_time_formatter: &'a DateTimeFormatter<fieldsets::YMDT>,
-        time_formatter: &'a DateTimeFormatter<fieldsets::T>,
-    ) -> Option<Self> {
-        // This looks convoluted because we need to ensure the units match up
-        let secs: u64 = secs.try_into().ok()?;
-        let now = SystemTime::now();
-        let filetime_diff = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|from_epoch| from_epoch.as_secs())
-            .ok()
-            .and_then(|now_secs| now_secs.checked_sub(secs))
-            .map(Duration::from_secs)?;
-        now.checked_sub(filetime_diff).map(|time| Self {
-            time,
-            date_time_formatter,
-            time_formatter,
-        })
-    }
-}
-
-impl Display for FormatTime<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let zoned = jiff::Zoned::try_from(self.time).unwrap();
-        let now = jiff::Zoned::now();
-        let icu_datetime = DateTime::convert_from(zoned.datetime());
-        if zoned.date() == now.date() {
-            f.write_str(fl!("today").as_str())?;
-            f.write_str(", ")?;
-            self.time_formatter.format(&icu_datetime).fmt(f)
-        } else {
-            self.date_time_formatter.format(&icu_datetime).fmt(f)
-        }
-    }
-}
-
-const fn format_time<'a>(
-    time: SystemTime,
-    date_time_formatter: &'a DateTimeFormatter<fieldsets::YMDT>,
-    time_formatter: &'a DateTimeFormatter<fieldsets::T>,
-) -> FormatTime<'a> {
-    FormatTime {
-        time,
-        date_time_formatter,
-        time_formatter,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn hidden_attribute(_metadata: &Metadata) -> bool {
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn hidden_attribute(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    // https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
-    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN == FILE_ATTRIBUTE_HIDDEN
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FsKind {
-    Local,
-    Remote,
-    Gvfs,
-}
-
-#[cfg(target_os = "linux")]
-pub fn fs_kind(metadata: &Metadata) -> FsKind {
-    //TODO: method to reload remote filesystems dynamically
-    //TODO: fix for https://github.com/eminence/procfs/issues/262
-    static DEVICES: LazyLock<FxHashMap<u64, FsKind>> = LazyLock::new(|| {
-        let mut devices = FxHashMap::default();
-        match procfs::process::Process::myself() {
-            Ok(process) => match process.mountinfo() {
-                Ok(mount_infos) => {
-                    devices = FxHashMap::from_iter(mount_infos.iter().filter_map(|mount_info| {
-                        let mut parts = mount_info.majmin.split(':');
-                        let major_str = parts.next()?;
-                        let minor_str = parts.next()?;
-                        let major = major_str.parse::<libc::c_uint>().ok()?;
-                        let minor = minor_str.parse::<libc::c_uint>().ok()?;
-                        let dev = libc::makedev(major, minor);
-                        // Network and distributed filesystem types
-                        // Based on common remote filesystem types found in /proc/mounts
-                        let kind = match mount_info.fs_type.as_str() {
-                            // SMB/CIFS variants
-                            "cifs" | "smb" | "smb2" | "smbfs" => FsKind::Remote,
-
-                            // NFS variants
-                            "nfs" | "nfs4" => FsKind::Remote,
-
-                            // FUSE-based remote filesystems
-                            "fuse.rclone" | "fuse.sshfs" | "fuse.davfs2" | "fuse.ceph"
-                            | "fuse.glusterfs" | "fuse.s3fs" | "fuse.goofys" | "fuse.gcsfuse"
-                            | "fuse.afp" | "fuse.afpfs" => FsKind::Remote,
-
-                            // Other network protocols
-                            "afs" | "coda" | "ncpfs" | "davfs" | "davfs2" | "shfs" => {
-                                FsKind::Remote
-                            }
-
-                            // Cluster/distributed filesystems
-                            "ceph" | "glusterfs" | "lustre" | "gfs" | "gfs2" | "ocfs2" => {
-                                FsKind::Remote
-                            }
-
-                            // GVFS (GNOME Virtual File System)
-                            "fuse.gvfsd-fuse" => FsKind::Gvfs,
-
-                            // Everything else is local
-                            _ => FsKind::Local,
-                        };
-                        Some((dev, kind))
-                    }));
-                }
-                Err(err) => {
-                    log::warn!("failed to get mount info: {err}");
-                }
-            },
-            Err(err) => {
-                log::warn!("failed to get process info: {err}");
-            }
-        }
-        devices
-    });
-    DEVICES.get(&metadata.dev()).map_or(FsKind::Local, |x| *x)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn fs_kind(_metadata: &Metadata) -> FsKind {
-    //TODO: support BSD, macOS, Windows?
-    FsKind::Local
-}
-
-#[cfg(not(feature = "desktop"))]
-fn get_desktop_file_display_name(path: &Path) -> Option<String> {
-    None
-}
-
-#[cfg(feature = "desktop")]
-fn get_desktop_file_display_name(path: &Path) -> Option<String> {
-    let locales = get_languages_from_env();
-    let entry = match DesktopEntry::from_path(path, Some(&locales)) {
-        Ok(ok) => ok,
-        Err(err) => {
-            log::warn!("failed to parse {}: {}", path.display(), err);
-            return None;
-        }
-    };
-
-    entry.name(&locales).map(|s| s.into_owned())
-}
-
-#[cfg(not(feature = "desktop"))]
-fn get_desktop_file_icon(path: &Path) -> Option<String> {
-    None
-}
-
-#[cfg(feature = "desktop")]
-fn get_desktop_file_icon(path: &Path) -> Option<String> {
-    let entry = match DesktopEntry::from_path::<&str>(path, None) {
-        Ok(ok) => ok,
-        Err(err) => {
-            log::warn!("failed to parse {}: {}", path.display(), err);
-            return None;
-        }
-    };
-
-    entry.icon().map(str::to_string)
-}
-
-/// Creates an icon handle from a desktop file's Icon field value.
-/// Supports both icon names (looked up in theme) and absolute paths (used directly).
-fn desktop_icon_handle(icon: &str, size: u16) -> widget::icon::Handle {
-    let icon_path = Path::new(icon);
-    if icon_path.is_absolute() && icon_path.exists() {
-        widget::icon::from_path(icon_path.to_path_buf())
-    } else {
-        widget::icon::from_name(icon).size(size).handle()
-    }
-}
-
 #[cfg(feature = "desktop")]
 pub fn parse_desktop_file(path: &Path) -> (Option<String>, Option<String>) {
     let locales = get_languages_from_env();
@@ -619,1044 +313,6 @@ pub fn parse_desktop_file(path: &Path) -> (Option<String>, Option<String>) {
         entry.name(&locales).map(|s| s.into_owned()),
         entry.icon().map(str::to_string),
     )
-}
-
-fn display_name_for_file(path: &Path, name: &str, get_from_gvfs: bool, is_desktop: bool) -> String {
-    if is_desktop {
-        return get_desktop_file_display_name(path).map_or_else(
-            || Item::display_name(name),
-            |desktop_name| Item::display_name(desktop_name.as_str()),
-        );
-    } else if get_from_gvfs {
-        #[cfg(feature = "gvfs")]
-        {
-            let file = gio::File::for_path(path);
-            if let Ok(info) = gio::prelude::FileExt::query_info(
-                &file,
-                "standard::display-name",
-                gio::FileQueryInfoFlags::NONE,
-                gio::Cancellable::NONE,
-            ) {
-                return Item::display_name(info.display_name().as_str());
-            }
-        }
-    }
-    Item::display_name(name)
-}
-
-#[cfg(feature = "gvfs")]
-pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
-    let file_name = file_info
-        .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_NAME)
-        .unwrap_or_default();
-    let mtime = file_info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
-    let mut is_desktop = false;
-    let remote = file_info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE);
-    let is_dir = matches!(file_info.file_type(), gio::FileType::Directory);
-
-    let size_opt = (!is_dir).then_some(file_info.size() as u64);
-
-    let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = if is_dir {
-        (
-            //TODO: make this a static
-            "inode/directory".parse().unwrap(),
-            folder_icon(&path, sizes.grid()),
-            folder_icon(&path, sizes.list()),
-            folder_icon(&path, sizes.list_condensed()),
-        )
-    } else {
-        // ALWAYS assume we're remote for mime guessing here, since gvfs reading can be expensive
-        // @todo - expose this as a config option?
-        let mime = mime_for_path(&path, None, true);
-
-        //TODO: clean this up, implement for trash
-        let icon_name_opt = if mime == "application/x-desktop" {
-            is_desktop = true;
-            get_desktop_file_icon(&path)
-        } else {
-            None
-        };
-        if let Some(icon_name) = icon_name_opt {
-            (
-                mime,
-                desktop_icon_handle(&icon_name, sizes.grid()),
-                desktop_icon_handle(&icon_name, sizes.list()),
-                desktop_icon_handle(&icon_name, sizes.list_condensed()),
-            )
-        } else {
-            (
-                mime.clone(),
-                mime_icon(mime.clone(), sizes.grid()),
-                mime_icon(mime.clone(), sizes.list()),
-                mime_icon(mime, sizes.list_condensed()),
-            )
-        }
-    };
-
-    let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if is_dir && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
-        //TODO: calculate children in the background (and make it cancellable?)
-        match fs::read_dir(&path) {
-            Ok(entries) => {
-                children_opt = Some(entries.count());
-            }
-            Err(err) => {
-                log::warn!("failed to read directory {}: {}", path.display(), err);
-            }
-        }
-    }
-
-    let display_name = display_name_for_file(&path, &file_info.display_name(), false, is_desktop);
-    let hidden = file_name.starts_with('.');
-
-    Item {
-        name: file_name.into(),
-        display_name,
-        is_mount_point: false,
-        metadata: ItemMetadata::GvfsPath {
-            mtime,
-            size_opt,
-            children_opt,
-        },
-        hidden,
-        image_dimensions: (!remote && mime.type_() == mime::IMAGE)
-            .then(|| image::image_dimensions(&path).ok())
-            .flatten(),
-        location_opt: Some(Location::Path(path)),
-        mime,
-        icon_handle_grid,
-        icon_handle_list,
-        icon_handle_list_condensed,
-        thumbnail_opt: if remote {
-            Some(ItemThumbnail::NotImage)
-        } else {
-            None
-        },
-        button_id: widget::Id::unique(),
-        pos_opt: Cell::new(None),
-        rect_opt: Cell::new(None),
-        selected: false,
-        highlighted: false,
-        overlaps_drag_rect: false,
-        dir_size,
-        cut: false,
-    }
-}
-
-pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item {
-    match search_item {
-        SearchItem::Path(path, name, metadata) => item_from_entry(path, name, metadata, sizes),
-        SearchItem::Trash(entry, metadata) => item_from_trash_entry(entry, metadata, sizes),
-    }
-}
-
-pub fn item_from_entry(
-    path: PathBuf,
-    name: String,
-    metadata: fs::Metadata,
-    sizes: IconSizes,
-) -> Item {
-    let mut is_desktop = false;
-    let mut is_gvfs = false;
-
-    let hidden = name.starts_with('.') || hidden_attribute(&metadata);
-
-    let remote = match fs_kind(&metadata) {
-        FsKind::Local => false,
-        FsKind::Remote => true,
-        #[cfg(feature = "gvfs")]
-        FsKind::Gvfs => {
-            is_gvfs = true;
-            let file = gio::File::for_path(&path);
-
-            match gio::prelude::FileExt::query_filesystem_info(
-                &file,
-                gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE,
-                gio::Cancellable::NONE,
-            ) {
-                Ok(info) => info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE),
-                Err(err) => {
-                    log::warn!(
-                        "failed to get GIO filesystem info for {}: {}",
-                        path.display(),
-                        err
-                    );
-                    true
-                }
-            }
-        }
-        #[cfg(not(feature = "gvfs"))]
-        FsKind::Gvfs => {
-            log::info!(
-                "gvfs feature not enabled, info may be inaccurate for {}",
-                path.display()
-            );
-            true
-        }
-    };
-
-    let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) =
-        if metadata.is_dir() {
-            (
-                //TODO: make this a static
-                "inode/directory".parse().unwrap(),
-                folder_icon(&path, sizes.grid()),
-                folder_icon(&path, sizes.list()),
-                folder_icon(&path, sizes.list_condensed()),
-            )
-        } else {
-            let mime = mime_for_path(&path, Some(&metadata), remote);
-            //TODO: clean this up, implement for trash
-            let icon_name_opt = if mime == "application/x-desktop" {
-                is_desktop = true;
-                get_desktop_file_icon(&path)
-            } else {
-                None
-            };
-            if let Some(icon_name) = icon_name_opt {
-                (
-                    mime,
-                    desktop_icon_handle(&icon_name, sizes.grid()),
-                    desktop_icon_handle(&icon_name, sizes.list()),
-                    desktop_icon_handle(&icon_name, sizes.list_condensed()),
-                )
-            } else {
-                (
-                    mime.clone(),
-                    mime_icon(mime.clone(), sizes.grid()),
-                    mime_icon(mime.clone(), sizes.list()),
-                    mime_icon(mime, sizes.list_condensed()),
-                )
-            }
-        };
-
-    let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if metadata.is_dir() && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
-        //TODO: calculate children in the background (and make it cancellable?)
-        match fs::read_dir(&path) {
-            Ok(entries) => {
-                children_opt = Some(entries.count());
-            }
-            Err(err) => {
-                log::warn!("failed to read directory {}: {}", path.display(), err);
-            }
-        }
-    }
-
-    let display_name = display_name_for_file(&path, &name, is_gvfs, is_desktop);
-
-    Item {
-        name,
-        display_name,
-        is_mount_point: false,
-        metadata: ItemMetadata::Path {
-            metadata,
-            children_opt,
-        },
-        hidden,
-        location_opt: Some(Location::Path(path)),
-        image_dimensions: None,
-        mime,
-        icon_handle_grid,
-        icon_handle_list,
-        icon_handle_list_condensed,
-        thumbnail_opt: remote.then_some(ItemThumbnail::NotImage),
-        button_id: widget::Id::unique(),
-        pos_opt: Cell::new(None),
-        rect_opt: Cell::new(None),
-        selected: false,
-        highlighted: false,
-        overlaps_drag_rect: false,
-        dir_size,
-        cut: false,
-    }
-}
-
-pub fn item_from_trash_entry(
-    entry: TrashItem,
-    metadata: TrashItemMetadata,
-    sizes: IconSizes,
-) -> Item {
-    let original_path = entry.original_path();
-    let name = entry.name.to_string_lossy().into_owned();
-    let display_name = Item::display_name(&name);
-
-    let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = match metadata.size
-    {
-        trash::TrashItemSize::Entries(_) => (
-            //TODO: make this a static
-            "inode/directory".parse().unwrap(),
-            folder_icon(&original_path, sizes.grid()),
-            folder_icon(&original_path, sizes.list()),
-            folder_icon(&original_path, sizes.list_condensed()),
-        ),
-        trash::TrashItemSize::Bytes(_) => {
-            // This passes remote = true so it does not read from the original path
-            let mime = mime_for_path(&original_path, None, true);
-            (
-                mime.clone(),
-                mime_icon(mime.clone(), sizes.grid()),
-                mime_icon(mime.clone(), sizes.list()),
-                mime_icon(mime, sizes.list_condensed()),
-            )
-        }
-    };
-
-    Item {
-        name,
-        display_name,
-        is_mount_point: false,
-        metadata: ItemMetadata::Trash { metadata, entry },
-        hidden: false,
-        location_opt: None,
-        image_dimensions: (mime.type_() == mime::IMAGE)
-            .then(|| image::image_dimensions(&original_path).ok())
-            .flatten(),
-        mime,
-        icon_handle_grid,
-        icon_handle_list,
-        icon_handle_list_condensed,
-        thumbnail_opt: Some(ItemThumbnail::NotImage),
-        button_id: widget::Id::unique(),
-        pos_opt: Cell::new(None),
-        rect_opt: Cell::new(None),
-        selected: false,
-        highlighted: false,
-        overlaps_drag_rect: false,
-        dir_size: DirSize::NotDirectory,
-        cut: false,
-    }
-}
-
-fn get_filename_from_path(path: &Path) -> Result<String, String> {
-    Ok(match path.file_name() {
-        Some(name_os) => name_os
-            .to_str()
-            .ok_or_else(|| {
-                format!(
-                    "failed to parse file name for {}: {name_os:?} is not valid UTF-8",
-                    path.display()
-                )
-            })?
-            .to_string(),
-        None => fl!("filesystem"),
-    })
-}
-
-pub fn item_from_path<P: Into<PathBuf>>(path: P, sizes: IconSizes) -> Result<Item, String> {
-    let path = path.into();
-    let name = get_filename_from_path(&path)?;
-    let metadata = fs::metadata(&path)
-        .map_err(|err| format!("failed to read metadata for {}: {}", path.display(), err))?;
-    Ok(item_from_entry(path, name, metadata, sizes))
-}
-
-pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
-    let mut items = Vec::new();
-    let mut hidden_files = Box::from([]);
-    let mut remote_scannable = false;
-
-    #[cfg(feature = "gvfs")]
-    {
-        if let Ok(path_meta) = fs::metadata(tab_path)
-            && fs_kind(&path_meta) == FsKind::Gvfs
-        {
-            let file = gio::File::for_path(tab_path);
-
-            // gio crate expects a comma delimited string
-            let attr_string = [
-                gio::FILE_ATTRIBUTE_STANDARD_DISPLAY_NAME.as_str(),
-                gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE.as_str(),
-                gio::FILE_ATTRIBUTE_TIME_MODIFIED.as_str(),
-                gio::FILE_ATTRIBUTE_STANDARD_SIZE.as_str(),
-                gio::FILE_ATTRIBUTE_STANDARD_TYPE.as_str(),
-                gio::FILE_ATTRIBUTE_STANDARD_NAME.as_str(),
-            ]
-            .join(",");
-
-            match gio::prelude::FileExt::enumerate_children(
-                &file,
-                attr_string.as_str(),
-                gio::FileQueryInfoFlags::NONE,
-                gio::Cancellable::NONE,
-            ) {
-                Ok(res) => {
-                    remote_scannable = true;
-                    items = res
-                        .filter_map(|file| {
-                            let file = file.ok()?;
-                            Some(item_from_gvfs_info(tab_path.join(file.name()), file, sizes))
-                        })
-                        .collect();
-                }
-                Err(err) => {
-                    log::warn!(
-                        "could not enumerate {} via gio: {}",
-                        tab_path.display(),
-                        err
-                    );
-                }
-            }
-        }
-    }
-
-    if !remote_scannable {
-        match fs::read_dir(tab_path) {
-            Ok(entries) => {
-                items = entries
-                    .filter_map(|entry_res| {
-                        let entry = entry_res
-                            .inspect_err(|err| {
-                                log::warn!(
-                                    "failed to read entry in {}: {}",
-                                    tab_path.display(),
-                                    err
-                                )
-                            })
-                            .ok()?;
-
-                        let path = entry.path();
-
-                        let name = entry
-                            .file_name()
-                            .into_string()
-                            .inspect_err(|name_os| {
-                                log::warn!(
-                                    "failed to parse entry at {}: {:?} is not valid UTF-8",
-                                    path.display(),
-                                    name_os
-                                )
-                            })
-                            .ok()?;
-
-                        if name == ".hidden" && path.is_file() {
-                            hidden_files = parse_hidden_file(&path);
-                        }
-
-                        let metadata = fs::metadata(&path)
-                            .inspect_err(|err| {
-                                log::warn!(
-                                    "failed to read metadata for entry at {}: {}",
-                                    path.display(),
-                                    err
-                                )
-                            })
-                            .ok()?;
-
-                        Some(item_from_entry(path, name, metadata, sizes))
-                    })
-                    .collect();
-            }
-            Err(err) => {
-                log::warn!("failed to read directory {}: {}", tab_path.display(), err);
-            }
-        }
-    }
-    items.sort_unstable_by(|a, b| match (a.metadata.is_dir(), b.metadata.is_dir()) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => LANGUAGE_SORTER.compare(&a.display_name, &b.display_name),
-    });
-    for item in &mut items {
-        if hidden_files.contains(&item.name) {
-            item.hidden = true;
-        }
-    }
-    items
-}
-
-pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
-    search_location: &SearchLocation,
-    term: &str,
-    show_hidden: bool,
-    callback: F,
-) {
-    if term.is_empty() {
-        return;
-    }
-
-    let pattern = regex::escape(term);
-    let regex = match regex::RegexBuilder::new(&pattern)
-        .case_insensitive(true)
-        .build()
-    {
-        Ok(ok) => ok,
-        Err(err) => {
-            log::warn!("failed to parse regex {pattern:?}: {err}");
-            return;
-        }
-    };
-
-    match search_location {
-        SearchLocation::Path(tab_path) => {
-            ignore::WalkBuilder::new(tab_path)
-                .standard_filters(false)
-                .hidden(!show_hidden)
-                //TODO: only use this on supported targets
-                .same_file_system(true)
-                .build_parallel()
-                .run(|| {
-                    Box::new(|entry_res| {
-                        let Ok(entry) = entry_res else {
-                            // Skip invalid entries
-                            return ignore::WalkState::Skip;
-                        };
-
-                        let Some(file_name) = entry.file_name().to_str() else {
-                            // Skip anything with an invalid name
-                            return ignore::WalkState::Skip;
-                        };
-
-                        if regex.is_match(file_name) {
-                            let path = entry.path();
-
-                            let metadata = match entry.metadata() {
-                                Ok(ok) => ok,
-                                Err(err) => {
-                                    log::warn!(
-                                        "failed to read metadata for entry at {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                    return ignore::WalkState::Continue;
-                                }
-                            };
-
-                            if !callback(SearchItem::Path(
-                                path.to_path_buf(),
-                                file_name.to_string(),
-                                metadata,
-                            )) {
-                                return ignore::WalkState::Quit;
-                            }
-                        }
-
-                        ignore::WalkState::Continue
-                    })
-                });
-        }
-        SearchLocation::Recents => {
-            let recent_files = match recently_used_xbel::parse_file() {
-                Ok(recent_files) => recent_files,
-                Err(err) => {
-                    log::warn!("Error reading recent files: {err:?}");
-                    return;
-                }
-            };
-
-            for bookmark in recent_files.bookmarks {
-                let path = uri_to_path(bookmark.href);
-                if let Some(path) = path
-                    && path.exists()
-                {
-                    let file_name = path.file_name();
-                    if let Some(file_name) = file_name {
-                        let file_name = file_name.to_string_lossy();
-                        if regex.is_match(&file_name) {
-                            match path.metadata() {
-                                Ok(metadata) => {
-                                    if !callback(SearchItem::Path(
-                                        path.to_path_buf(),
-                                        file_name.to_string(),
-                                        metadata,
-                                    )) {
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    log::warn!(
-                                        "failed to read metadata for entry at {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                }
-                            };
-                        }
-                    }
-                }
-            }
-        }
-        SearchLocation::Trash => {
-            Trash::scan_search(callback, &regex);
-        }
-    }
-}
-
-fn uri_to_path(uri: String) -> Option<PathBuf> {
-    uri.parse::<url::Url>().ok().and_then(|url| {
-        //TODO support for external drive or cloud?
-        if url.scheme() == "file" {
-            url.to_file_path().ok()
-        } else {
-            None
-        }
-    })
-}
-
-pub fn has_recents() -> bool {
-    match recently_used_xbel::parse_file() {
-        Ok(recent_files) => !recent_files.bookmarks.is_empty(),
-        Err(_) => false,
-    }
-}
-
-pub fn scan_recents(sizes: IconSizes) -> Vec<Item> {
-    let recent_files = match recently_used_xbel::parse_file() {
-        Ok(recent_files) => recent_files,
-        Err(err) => {
-            log::warn!("Error reading recent files: {err:?}");
-            return Vec::new();
-        }
-    };
-    let mut recents: Vec<_> = recent_files
-        .bookmarks
-        .into_iter()
-        .filter_map(|bookmark| {
-            let path = uri_to_path(bookmark.href)?;
-            let last_edit = bookmark.modified.parse::<jiff::Timestamp>().ok()?;
-            let last_visit = bookmark.visited.parse::<jiff::Timestamp>().ok()?;
-
-            if path.exists() {
-                let file_name = path.file_name()?;
-                let name = file_name.to_string_lossy().to_string();
-
-                let metadata = match path.metadata() {
-                    Ok(ok) => ok,
-                    Err(err) => {
-                        log::warn!(
-                            "failed to read metadata for entry at {}: {}",
-                            path.display(),
-                            err
-                        );
-                        return None;
-                    }
-                };
-
-                let item = item_from_entry(path, name, metadata, sizes);
-                Some((item, last_edit.min(last_visit)))
-            } else {
-                log::warn!("recent file path does not exist: {}", path.display());
-                None
-            }
-        })
-        .collect();
-
-    recents.sort_by_key(|recent| Reverse(recent.1));
-
-    recents.into_iter().take(50).map(|(item, _)| item).collect()
-}
-
-pub fn scan_network(uri: &str, sizes: IconSizes) -> Vec<Item> {
-    for mounter in MOUNTERS.values() {
-        match mounter.network_scan(uri, sizes) {
-            Some(Ok(items)) => return items,
-            Some(Err(err)) => {
-                log::warn!("failed to scan {uri:?}: {err}");
-            }
-            None => {}
-        }
-    }
-    Vec::new()
-}
-
-//TODO: organize desktop items based on display
-pub fn scan_desktop(
-    tab_path: &PathBuf,
-    _display: &str,
-    desktop_config: DesktopConfig,
-    mut sizes: IconSizes,
-) -> Vec<Item> {
-    sizes.grid = desktop_config.icon_size;
-
-    let mut items = Vec::new();
-
-    if desktop_config.show_content {
-        items.extend(scan_path(tab_path, sizes));
-    }
-
-    if desktop_config.show_mounted_drives {
-        for mounter in MOUNTERS.values() {
-            let Some(mounter_items) = mounter.items(sizes) else {
-                continue;
-            };
-            items.extend(mounter_items.into_iter().filter_map(|mounter_item| {
-                let path = mounter_item.path()?;
-                // Get most item data from path
-                let mut item = match item_from_path(&path, sizes) {
-                    Ok(item) => item,
-                    Err(err) => {
-                        log::warn!(
-                            "failed to get item from mounter item {}: {}",
-                            path.display(),
-                            err
-                        );
-                        return None;
-                    }
-                };
-
-                //Override some data with mounter information
-                item.name = mounter_item.name();
-                item.display_name = Item::display_name(&item.name);
-
-                //TODO: use icon size for mounter item icon
-                if let Some(icon) = mounter_item.icon(false) {
-                    item.icon_handle_grid.clone_from(&icon);
-                    item.icon_handle_list.clone_from(&icon);
-                    item.icon_handle_list_condensed = icon;
-                }
-
-                Some(item)
-            }));
-        }
-    }
-
-    if desktop_config.show_trash {
-        let name = fl!("trash");
-        let display_name = Item::display_name(&name);
-
-        let metadata = ItemMetadata::SimpleDir {
-            entries: Trash::entries() as u64,
-        };
-
-        let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = {
-            (
-                "inode/directory".parse().unwrap(),
-                Trash::icon(sizes.grid()),
-                Trash::icon(sizes.list()),
-                Trash::icon(sizes.list_condensed()),
-            )
-        };
-
-        items.push(Item {
-            name,
-            display_name,
-            is_mount_point: false,
-            metadata,
-            hidden: false,
-            location_opt: Some(Location::Trash),
-            image_dimensions: None,
-            mime,
-            icon_handle_grid,
-            icon_handle_list,
-            icon_handle_list_condensed,
-            thumbnail_opt: Some(ItemThumbnail::NotImage),
-            button_id: widget::Id::unique(),
-            pos_opt: Cell::new(None),
-            rect_opt: Cell::new(None),
-            selected: false,
-            highlighted: false,
-            overlaps_drag_rect: false,
-            dir_size: DirSize::NotDirectory,
-            cut: false,
-        });
-    }
-
-    items
-}
-
-#[derive(Clone, Debug)]
-pub struct EditLocation {
-    pub location: Location,
-    pub completions: Option<Vec<(String, PathBuf)>>,
-    pub selected: Option<usize>,
-}
-
-impl EditLocation {
-    pub fn resolve(&self) -> Option<Location> {
-        if let Location::Network(uri, ..) = &self.location {
-            MOUNTERS
-                .values()
-                .find_map(|mounter| mounter.dir_info(uri))
-                .map(|(uri, display_name, path_opt)| Location::Network(uri, display_name, path_opt))
-        } else {
-            let Some(selected) = self.selected else {
-                return Some(self.location.clone());
-            };
-            let completions = self.completions.as_ref()?;
-            let completion = completions.get(selected)?;
-            Some(self.location.with_path(completion.1.clone()).normalize())
-        }
-    }
-
-    pub fn select(&mut self, forwards: bool) {
-        if let Some(completions) = &self.completions {
-            if completions.is_empty() {
-                self.selected = None;
-            } else {
-                let mut selected = if forwards {
-                    self.selected.and_then(|x| x.checked_add(1)).unwrap_or(0)
-                } else {
-                    self.selected
-                        .and_then(|x| x.checked_sub(1))
-                        .unwrap_or(completions.len() - 1)
-                };
-                if selected >= completions.len() {
-                    selected = 0;
-                }
-                self.selected = Some(selected);
-
-                // Automatically resolve if there is only one completion
-                if completions.len() == 1
-                    && let Some(resolved) = self.resolve()
-                {
-                    self.location = resolved;
-                    self.selected = None;
-                }
-            }
-        } else {
-            self.selected = None;
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum SearchLocation {
-    Path(PathBuf),
-    Recents,
-    Trash,
-}
-
-impl std::fmt::Display for SearchLocation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Path(path) => write!(f, "{}", path.display()),
-            Self::Recents => write!(f, "recents"),
-            Self::Trash => write!(f, "trash"),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum SearchItem {
-    Path(PathBuf, String, fs::Metadata),
-    Trash(TrashItem, TrashItemMetadata),
-}
-
-impl From<Location> for EditLocation {
-    fn from(location: Location) -> Self {
-        Self {
-            location,
-            completions: None,
-            selected: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum Location {
-    Desktop(PathBuf, String, DesktopConfig),
-    Network(String, String, Option<PathBuf>),
-    Path(PathBuf),
-    Recents,
-    Search(SearchLocation, String, bool, Instant),
-    Trash,
-}
-
-impl std::fmt::Display for Location {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Desktop(path, display, ..) => {
-                write!(f, "{} on display {display}", path.display())
-            }
-            Self::Network(uri, ..) => write!(f, "{uri}"),
-            Self::Path(path) => write!(f, "{}", path.display()),
-            Self::Recents => write!(f, "recents"),
-            Self::Search(location, term, ..) => {
-                write!(f, "search {} for {}", location, term)
-            }
-            Self::Trash => write!(f, "trash"),
-        }
-    }
-}
-
-impl Location {
-    pub fn normalize(&self) -> Self {
-        if let Location::Network(uri, ..) = self {
-            if !uri.ends_with('/') {
-                let mut uri = uri.clone();
-                uri.push('/');
-                self.with_uri(uri)
-            } else {
-                self.clone()
-            }
-        } else if let Some(mut path) = self.path_opt().cloned() {
-            // Canonicalize path, if possible
-            if let Ok(canonical) = fs::canonicalize(&path) {
-                path = canonical;
-            }
-            // Add trailing slash if location is a directory
-            if path.is_dir() {
-                path.push("");
-            }
-            self.with_path(path)
-        } else {
-            self.clone()
-        }
-    }
-
-    pub fn ancestors(&self) -> Vec<(Self, String)> {
-        self.path_opt().map_or_else(Default::default, |path| {
-            path.ancestors()
-                .scan(false, |found_home, ancestor| {
-                    (!*found_home).then(|| {
-                        let (name, is_home) = folder_name(ancestor);
-                        *found_home = is_home;
-                        (self.with_path(ancestor.to_path_buf()), name)
-                    })
-                })
-                .collect()
-        })
-    }
-
-    pub const fn path_opt(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Desktop(path, ..) => Some(path),
-            Self::Path(path) => Some(path),
-            Self::Search(SearchLocation::Path(path), ..) => Some(path),
-            Self::Network(_, _, path) => path.as_ref(),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn into_path_opt(self) -> Option<PathBuf> {
-        match self {
-            Self::Desktop(path, ..) => Some(path),
-            Self::Path(path) => Some(path),
-            Self::Search(SearchLocation::Path(path), ..) => Some(path),
-            Self::Network(_, _, path) => path,
-            _ => None,
-        }
-    }
-
-    pub fn with_path(&self, path: PathBuf) -> Self {
-        let path = Self::expand_tilde(path);
-        match self {
-            Self::Desktop(_, display, desktop_config) => {
-                Self::Desktop(path, display.clone(), *desktop_config)
-            }
-            Self::Path(..) => Self::Path(path),
-            Self::Search(SearchLocation::Path(_), term, show_hidden, time) => Self::Search(
-                SearchLocation::Path(path),
-                term.clone(),
-                *show_hidden,
-                *time,
-            ),
-
-            other => other.clone(),
-        }
-    }
-
-    pub fn with_uri(&self, uri: String) -> Self {
-        if let Self::Network(_, name, path) = self {
-            Self::Network(uri, name.clone(), path.clone())
-        } else {
-            self.clone()
-        }
-    }
-
-    pub fn scan(&self, sizes: IconSizes) -> (Option<Item>, Vec<Item>) {
-        let items = match self {
-            Self::Desktop(path, display, desktop_config) => {
-                scan_desktop(path, display, *desktop_config, sizes)
-            }
-            Self::Path(path) => scan_path(path, sizes),
-            Self::Search(..) => {
-                // Search is done incrementally
-                Vec::new()
-            }
-            Self::Trash => Trash::scan(sizes),
-            Self::Recents => scan_recents(sizes),
-            Self::Network(uri, _, _) => scan_network(uri, sizes),
-        };
-        let parent_item_opt = match self.path_opt() {
-            Some(path) => match item_from_path(path, sizes) {
-                Ok(item) => Some(item),
-                Err(err) => {
-                    log::warn!("failed to get item for {}: {}", path.display(), err);
-                    None
-                }
-            },
-            //TODO: support other locations?
-            None => None,
-        };
-        (parent_item_opt, items)
-    }
-
-    pub fn title(&self) -> String {
-        match self {
-            Self::Desktop(path, _, _) => {
-                let (name, _) = folder_name(path);
-                name
-            }
-            Self::Path(path) => {
-                let (name, _) = folder_name(path);
-                name
-            }
-            Self::Search(location, term, ..) => {
-                let name = match location {
-                    SearchLocation::Path(path) => folder_name(path).0,
-                    SearchLocation::Trash => fl!("trash"),
-                    SearchLocation::Recents => fl!("recents"),
-                };
-
-                //TODO: translate
-                format!("Search \"{term}\": {name}")
-            }
-            Self::Trash => {
-                fl!("trash")
-            }
-            Self::Recents => {
-                fl!("recents")
-            }
-            Self::Network(display_name, ..) => display_name.clone(),
-        }
-    }
-
-    /// Expand a path that starts with "~" with the
-    /// user's home directory
-    pub fn expand_tilde(path: PathBuf) -> PathBuf {
-        let mut components = path.components();
-        match components.next() {
-            Some(path::Component::Normal(os_str)) if os_str == "~" => {
-                if let Some(home) = dirs::home_dir() {
-                    home.join(components.as_path())
-                } else {
-                    path
-                }
-            }
-            _ => path,
-        }
-    }
-
-    pub fn is_trash(&self) -> bool {
-        matches!(
-            self,
-            Location::Trash | Location::Search(SearchLocation::Trash, ..)
-        )
-    }
-
-    pub fn is_recents(&self) -> bool {
-        matches!(
-            self,
-            Location::Recents | Location::Search(SearchLocation::Recents, ..)
-        )
-    }
-
-    /// Returns true if this location supports paste operations (not Trash)
-    pub fn supports_paste(&self) -> bool {
-        matches!(
-            self,
-            Self::Desktop(..)
-                | Self::Path(..)
-                | Self::Search(..)
-                | Self::Recents
-                | Self::Network(_, _, Some(_))
-        )
-    }
 }
 
 pub struct TaskWrapper(pub cosmic::Task<Message>);
@@ -1676,13 +332,14 @@ impl fmt::Debug for TaskWrapper {
 #[derive(Debug)]
 pub enum Command {
     Action(Action),
+    Surface(cosmic::surface::Action<Message>),
     AddNetworkDrive,
     AddToSidebar(PathBuf),
     AutoScroll(Option<f32>),
     ChangeLocation(String, Location, Option<Vec<PathBuf>>),
-    ContextMenu(Option<Point>, Option<window::Id>),
     Delete(Vec<PathBuf>),
     DropFiles(PathBuf, ClipboardPaste),
+    ClearRecents,
     EmptyTrash,
     #[cfg(feature = "desktop")]
     ExecEntryAction(cosmic::desktop::DesktopEntryData, usize),
@@ -1710,9 +367,9 @@ pub enum Message {
     ClickRelease(Option<usize>),
     Config(TabConfig),
     ContextAction(Action),
-    ContextMenu(Option<Point>, Option<window::Id>),
-    LocationContextMenuPoint(Option<Point>),
-    LocationContextMenuIndex(Option<Point>, Option<usize>),
+    RightClickBackground,
+    Surface(cosmic::surface::Action<Message>),
+    LocationContextMenuIndex(Option<usize>),
     LocationMenuAction(LocationMenuAction),
     Drag(Option<Rectangle>),
     DragEnd,
@@ -1722,6 +379,7 @@ pub enum Message {
     EditLocationSubmit,
     EditLocationTab,
     OpenInNewTab(PathBuf),
+    ClearRecents,
     EmptyTrash,
     #[cfg(feature = "desktop")]
     ExecEntryAction(Option<PathBuf>, usize),
@@ -1733,6 +391,8 @@ pub enum Message {
     GoPrevious,
     ItemDown,
     ItemLeft,
+    ItemPageDown,
+    ItemPageUp,
     ItemRight,
     ItemUp,
     Location(Location),
@@ -1769,6 +429,11 @@ pub enum Message {
     HighlightDeactivate(usize),
     HighlightActivate(usize),
     DirectorySize(PathBuf, DirSize),
+    #[cfg(feature = "gvfs")]
+    DirectoryChildren(PathBuf, usize),
+    Checksums(PathBuf, ChecksumState),
+    CalculateChecksums(PathBuf),
+    CopyChecksum(String),
     ImageDecoded(PathBuf, u32, u32, Vec<u8>, Option<(u32, u32)>, u64), // path, width, height, pixels, display_size, generation
 }
 
@@ -1785,778 +450,6 @@ impl MenuAction for LocationMenuAction {
 
     fn message(&self) -> Self::Message {
         Message::LocationMenuAction(*self)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum DirSize {
-    Calculating(Controller),
-    Directory(u64),
-    NotDirectory,
-    Error(String),
-}
-
-#[derive(Clone, Debug)]
-pub enum ItemMetadata {
-    Path {
-        metadata: Metadata,
-        children_opt: Option<usize>,
-    },
-    Trash {
-        metadata: trash::TrashItemMetadata,
-        entry: trash::TrashItem,
-    },
-    SimpleDir {
-        entries: u64,
-    },
-    SimpleFile {
-        size: u64,
-    },
-    #[cfg(feature = "gvfs")]
-    GvfsPath {
-        mtime: u64,
-        size_opt: Option<u64>,
-        children_opt: Option<usize>,
-    },
-}
-
-impl ItemMetadata {
-    pub fn is_dir(&self) -> bool {
-        match self {
-            Self::Path { metadata, .. } => metadata.is_dir(),
-            Self::Trash { metadata, .. } => match metadata.size {
-                trash::TrashItemSize::Entries(_) => true,
-                trash::TrashItemSize::Bytes(_) => false,
-            },
-            Self::SimpleDir { .. } => true,
-            Self::SimpleFile { .. } => false,
-            #[cfg(feature = "gvfs")]
-            Self::GvfsPath { children_opt, .. } => children_opt.is_some(),
-        }
-    }
-
-    pub fn modified(&self) -> Option<SystemTime> {
-        match self {
-            Self::Path { metadata, .. } => metadata.modified().ok(),
-            #[cfg(feature = "gvfs")]
-            Self::GvfsPath { mtime, .. } => {
-                Some(SystemTime::UNIX_EPOCH + Duration::from_secs(*mtime))
-            }
-            _ => None,
-        }
-    }
-
-    pub fn file_size(&self) -> Option<u64> {
-        match self {
-            Self::Path { metadata, .. } => (!metadata.is_dir()).then_some(metadata.len()),
-            Self::Trash { metadata, .. } => match metadata.size {
-                TrashItemSize::Bytes(size) => Some(size),
-                TrashItemSize::Entries(_) => None,
-            },
-            #[cfg(feature = "gvfs")]
-            Self::GvfsPath { size_opt, .. } => *size_opt,
-            _ => None,
-        }
-    }
-
-    pub fn children_count(&self) -> Option<&usize> {
-        match &self {
-            ItemMetadata::Path { children_opt, .. } => children_opt.as_ref(),
-            #[cfg(feature = "gvfs")]
-            ItemMetadata::GvfsPath { children_opt, .. } => children_opt.as_ref(),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum ItemThumbnail {
-    NotImage,
-    Image(widget::image::Handle, Option<(u32, u32)>),
-    Svg(widget::svg::Handle),
-    Text(widget::text_editor::Content),
-}
-
-impl Clone for ItemThumbnail {
-    fn clone(&self) -> Self {
-        match self {
-            Self::NotImage => Self::NotImage,
-            Self::Image(handle, size_opt) => Self::Image(handle.clone(), *size_opt),
-            Self::Svg(handle) => Self::Svg(handle.clone()),
-            // Content cannot be cloned simply
-            Self::Text(content) => {
-                Self::Text(widget::text_editor::Content::with_text(&content.text()))
-            }
-        }
-    }
-}
-
-impl ItemThumbnail {
-    pub fn new(
-        path: &Path,
-        metadata: ItemMetadata,
-        mime: mime::Mime,
-        mut thumbnail_size: u32,
-        max_mem: u64,
-        jobs: usize,
-        max_size_mb: u64,
-    ) -> Self {
-        let thumbnail_cacher =
-            ThumbnailCacher::new(path, ThumbnailSize::from_pixel_size(thumbnail_size));
-        match thumbnail_cacher.as_ref() {
-            Ok(cache) => match cache.get_cached_thumbnail() {
-                CachedThumbnail::Valid((thumbnail_path, size)) => {
-                    // Check original image dimensions even when loading cached thumbnail
-                    // This prevents trying to load huge images in preview mode
-                    let original_dims = match image::image_dimensions(path) {
-                        Ok((width, height)) => Some((width, height)),
-                        Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
-                    };
-
-                    return Self::Image(
-                        widget::image::Handle::from_path(thumbnail_path),
-                        original_dims,
-                    );
-                }
-                CachedThumbnail::Failed => {
-                    if mime.type_() != mime::IMAGE {
-                        return Self::NotImage;
-                    }
-                }
-                CachedThumbnail::RequiresUpdate(size) => {
-                    thumbnail_size = size.pixel_size();
-                }
-            },
-            Err(err) => {
-                log::warn!(
-                    "failed to create ThumbnailCache for {}: {}",
-                    path.display(),
-                    err
-                );
-            }
-        }
-
-        let size = metadata.file_size().unwrap_or_default();
-        let check_size = |thumbnailer: &str, max_size| {
-            if size <= max_size {
-                true
-            } else {
-                log::warn!(
-                    "skipping internal {} thumbnailer for {}: file size {} is larger than {}",
-                    thumbnailer,
-                    path.display(),
-                    format_size(size),
-                    format_size(max_size)
-                );
-                false
-            }
-        };
-
-        let mut tried_supported_file = false;
-        // First try built-in image thumbnailer
-        if mime.type_() == mime::IMAGE && check_size("image", max_size_mb * 1000 * 1000) {
-            // Check if image dimensions would exceed available memory budget
-            // The GPU tiling system can handle large images, but we still need to decode them first
-            let dimensions_ok = match image::image_dimensions(path) {
-                Ok((width, height)) => {
-                    if exceeds_memory_limit(width, height, max_mem) {
-                        log::warn!(
-                            "skipping thumbnail generation for {}: {}x{} image would exceed {}MB memory budget",
-                            path.display(),
-                            width,
-                            height,
-                            max_mem
-                        );
-                        false
-                    } else {
-                        if should_use_tiling(width, height) {
-                            log::info!(
-                                "Large image {}x{} detected, will use GPU tiling for display",
-                                width,
-                                height
-                            );
-                        }
-                        true
-                    }
-                }
-                Err(err) => {
-                    log::debug!(
-                        "failed to read dimensions for {}: {}, will try decoding",
-                        path.display(),
-                        err
-                    );
-                    true // If we can't read dimensions, try anyway
-                }
-            };
-
-            if !dimensions_ok {
-                // Skip this image entirely since it is too large to safely decode
-                return Self::NotImage;
-            }
-
-            tried_supported_file = true;
-            let dyn_img = match image::ImageReader::open(path)
-                .and_then(image::ImageReader::with_guessed_format)
-            {
-                Ok(mut reader) => {
-                    let mut limits = image::Limits::default();
-                    let max_ram = max_mem * 1000 * 1000 / jobs as u64;
-                    limits.max_alloc = Some(max_ram);
-                    reader.limits(limits);
-                    match reader.decode() {
-                        Ok(reader) => Some(reader),
-                        Err(err) => {
-                            log::warn!("failed to decode {}: {}", path.display(), err);
-                            None
-                        }
-                    }
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                    None
-                }
-            };
-
-            if let Some(dyn_img) = dyn_img {
-                let (img_width, img_height) = (dyn_img.width(), dyn_img.height());
-
-                if let Ok(cacher) = thumbnail_cacher.as_ref() {
-                    match cacher.update_with_image(dyn_img) {
-                        Ok(thumb_path) => {
-                            return Self::Image(
-                                widget::image::Handle::from_path(thumb_path),
-                                Some((img_width, img_height)),
-                            );
-                        }
-                        Err(err) => {
-                            log::warn!("cacher failed to decode {}: {}", path.display(), err);
-                        }
-                    }
-                } else {
-                    // Fallback for when thumbnail cacher isn't available.
-                    let thumbnail = dyn_img
-                        .thumbnail(thumbnail_size, thumbnail_size)
-                        .into_rgba8();
-                    return Self::Image(
-                        widget::image::Handle::from_rgba(
-                            thumbnail.width(),
-                            thumbnail.height(),
-                            thumbnail.into_raw(),
-                        ),
-                        Some((img_width, img_height)),
-                    );
-                }
-            }
-        }
-
-        // Try external thumbnailers.
-        let thumbnail_dir = thumbnail_cacher
-            .as_ref()
-            .ok()
-            .map(ThumbnailCacher::thumbnail_dir);
-        if let Some((item_thumbnail, temp_file)) =
-            Self::generate_thumbnail_external(path, &mime, thumbnail_size, thumbnail_dir)
-        {
-            if let Ok(cache) = thumbnail_cacher
-                && let Err(err) = cache.update_with_temp_file(temp_file)
-            {
-                log::warn!("failed to update cache for {}: {}", path.display(), err);
-            }
-            return item_thumbnail;
-        }
-
-        tried_supported_file = tried_supported_file || !thumbnailer(&mime).is_empty();
-
-        // Try internal thumbnailers that don't get cached.
-        //TODO: adjust limits for internal thumbnailers as desired
-        if mime.type_() == mime::IMAGE
-            && mime.subtype() == mime::SVG
-            && check_size("svg", 8 * 1000 * 1000)
-        {
-            tried_supported_file = true;
-            // Try built-in svg thumbnailer
-            match fs::read(path) {
-                Ok(data) => {
-                    //TODO: validate SVG data
-                    return Self::Svg(widget::svg::Handle::from_memory(data));
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                }
-            }
-        } else if mime.type_() == mime::TEXT && check_size("text", 8 * 1000 * 1000) {
-            /*TODO: fix performance issues, widget::text_editor::Content::with_text forces all text to shape, which blocks rendering
-            match fs::read_to_string(&path) {
-                Ok(data) => {
-                    return ItemThumbnail::Text(widget::text_editor::Content::with_text(&data));
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                }
-            }
-            */
-        }
-
-        // If we weren't able to create a thumbnail, but we should have
-        // been able to, create a fail marker so that it isn't tried the
-        // next time.
-        if let Ok(cacher) = thumbnail_cacher
-            && tried_supported_file
-            && let Err(err) = cacher.create_fail_marker()
-        {
-            log::warn!(
-                "failed to create thumbnail fail marker for {}: {}",
-                path.display(),
-                err
-            );
-        }
-
-        Self::NotImage
-    }
-
-    fn generate_thumbnail_external(
-        path: &Path,
-        mime: &mime::Mime,
-        thumbnail_size: u32,
-        thumbnail_dir: Option<&Path>,
-    ) -> Option<(Self, NamedTempFile)> {
-        // Try external thumbnailers
-        for thumbnailer in thumbnailer(mime) {
-            let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
-            let prefix = if is_evince {
-                //TODO: apparmor config for evince-thumbnailer does not allow /tmp/cosmic-files*
-                "gnome-desktop-"
-            } else {
-                "cosmic-files-"
-            };
-
-            // It's preferable to create the tempfile in the same directory as the final cached
-            // thumbnail to ensure that no copies across filesytems need to be made. However,
-            // the apparmor config for evince-thumbnailer does not allow this, so we need to
-            // fallback to the system tempdir.
-            let dir = if is_evince { None } else { thumbnail_dir };
-            let file = match dir {
-                Some(d) => tempfile::Builder::new().prefix(prefix).tempfile_in(d),
-                None => tempfile::Builder::new().prefix(prefix).tempfile(),
-            };
-            let file = match file {
-                Ok(ok) => ok,
-                Err(err) => {
-                    log::warn!(
-                        "failed to create temporary file for thumbnail of {}: {}",
-                        path.display(),
-                        err
-                    );
-                    continue;
-                }
-            };
-
-            let Some(mut command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
-                continue;
-            };
-            match command.status() {
-                Ok(status) => {
-                    if status.success() {
-                        match image::ImageReader::open(file.path())
-                            .and_then(ImageReader::with_guessed_format)
-                        {
-                            Ok(reader) => match reader.decode().map(DynamicImage::into_rgba8) {
-                                Ok(image) => {
-                                    return Some((
-                                        Self::Image(
-                                            widget::image::Handle::from_rgba(
-                                                image.width(),
-                                                image.height(),
-                                                image.into_raw(),
-                                            ),
-                                            None,
-                                        ),
-                                        file,
-                                    ));
-                                }
-                                Err(err) => {
-                                    log::warn!("failed to decode {}: {}", path.display(), err);
-                                }
-                            },
-                            Err(err) => {
-                                log::warn!("failed to read {}: {}", path.display(), err);
-                            }
-                        }
-                    } else {
-                        log::warn!(
-                            "failed to run {:?} for {}: {}",
-                            thumbnailer,
-                            path.display(),
-                            status
-                        );
-                    }
-                }
-                Err(err) => {
-                    log::warn!(
-                        "failed to run {thumbnailer:?} for {}: {}",
-                        path.display(),
-                        err
-                    );
-                }
-            }
-        }
-
-        None
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Item {
-    pub name: String,
-    pub is_mount_point: bool,
-    pub display_name: String,
-    pub metadata: ItemMetadata,
-    pub hidden: bool,
-    pub location_opt: Option<Location>,
-    pub mime: Mime,
-    pub image_dimensions: Option<(u32, u32)>,
-    pub icon_handle_grid: widget::icon::Handle,
-    pub icon_handle_list: widget::icon::Handle,
-    pub icon_handle_list_condensed: widget::icon::Handle,
-    pub thumbnail_opt: Option<ItemThumbnail>,
-    pub button_id: widget::Id,
-    pub pos_opt: Cell<Option<(usize, usize)>>,
-    pub rect_opt: Cell<Option<Rectangle>>,
-    pub selected: bool,
-    pub highlighted: bool,
-    pub cut: bool,
-    pub overlaps_drag_rect: bool,
-    pub dir_size: DirSize,
-}
-
-impl Item {
-    fn display_name(name: &str) -> String {
-        // In order to wrap at periods and underscores, add a zero width space after each one
-        name.replace('.', ".\u{200B}").replace('_', "_\u{200B}")
-    }
-
-    /// Text widget for a filename in grid/icon view: word-or-glyph wrapping, middle-ellipsized to 3 lines.
-    fn grid_display_name<'a>(
-        name: impl Into<Cow<'a, str>> + 'a,
-    ) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
-        widget::text::body(name)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(
-                3,
-            )))
-    }
-
-    /// Text widget for a filename in list view: word-or-glyph wrapping, middle-ellipsized to 1 line.
-    fn list_display_name<'a>(
-        name: impl Into<Cow<'a, str>> + 'a,
-    ) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
-        widget::text::body(name)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(
-                1,
-            )))
-    }
-
-    pub fn path_opt(&self) -> Option<&PathBuf> {
-        self.location_opt.as_ref()?.path_opt()
-    }
-
-    pub fn can_gallery(&self) -> bool {
-        self.mime.type_() == mime::IMAGE || self.mime.type_() == mime::TEXT
-    }
-
-    pub fn file_metadata(&self) -> Option<Metadata> {
-        match &self.metadata {
-            ItemMetadata::Path { metadata, .. } => Some(metadata.clone()),
-            #[cfg(feature = "gvfs")]
-            ItemMetadata::GvfsPath { .. } => self.path_opt().and_then(|p| fs::metadata(p).ok()),
-            _ => {
-                //TODO: other metadata types
-                None
-            }
-        }
-    }
-
-    fn preview(&self) -> Element<'_, Message> {
-        let spacing = cosmic::theme::active().cosmic().spacing;
-        // This loads the image only if thumbnailing worked
-        let icon = widget::icon::icon(self.icon_handle_grid.clone())
-            .content_fit(ContentFit::Contain)
-            .size(IconSizes::default().grid())
-            .into();
-        match self
-            .thumbnail_opt
-            .as_ref()
-            .unwrap_or(&ItemThumbnail::NotImage)
-        {
-            ItemThumbnail::NotImage => icon,
-            ItemThumbnail::Image(handle, _original_dims) => {
-                // Preview pane: ALWAYS show thumbnail for instant, responsive UI
-                // Full resolution loading happens in gallery mode
-                widget::image(handle.clone()).into()
-            }
-            ItemThumbnail::Svg(handle) => widget::svg(handle.clone()).into(),
-            ItemThumbnail::Text(content) => widget::text_editor(content)
-                .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
-                    text_editor_class,
-                )))
-                .width(THUMBNAIL_SIZE as f32)
-                .height(Length::Fixed(THUMBNAIL_SIZE as f32))
-                .padding(spacing.space_xxs)
-                .into(),
-        }
-    }
-
-    pub fn preview_actions(&self) -> Element<'_, Message> {
-        let mut row = widget::row::with_capacity(3)
-            .align_y(Alignment::Center)
-            .spacing(theme::spacing().space_xxs)
-            .push(
-                widget::button::icon(widget::icon::from_name("go-previous-symbolic"))
-                    .on_press(Message::ItemLeft),
-            )
-            .push(
-                widget::button::icon(widget::icon::from_name("go-next-symbolic"))
-                    .on_press(Message::ItemRight),
-            );
-        if self.can_gallery()
-            && let Some(_path) = self.path_opt()
-        {
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("view-fullscreen-symbolic"))
-                    .on_press(Message::Gallery(true)),
-            );
-        }
-        row.into()
-    }
-
-    pub fn preview_view<'a>(
-        &'a self,
-        mime_app_cache_opt: Option<&'a mime_app::MimeAppCache>,
-        military_time: bool,
-    ) -> Element<'a, Message> {
-        let cosmic_theme::Spacing {
-            space_xxxs,
-            space_m,
-            ..
-        } = theme::active().cosmic().spacing;
-
-        let mut column = widget::column::with_capacity(4).spacing(space_m);
-
-        column = column.push(
-            widget::container(self.preview())
-                .center_x(Length::Fill)
-                .max_height(THUMBNAIL_SIZE as f32),
-        );
-
-        let mut details = widget::column::with_capacity(8).spacing(space_xxxs);
-        details = details.push(widget::text::heading(self.name.clone()));
-        details = details.push(widget::text::body(fl!(
-            "type",
-            mime = self.mime.to_string()
-        )));
-        let mut settings = Vec::new();
-        if let Some(mime_app_cache) = mime_app_cache_opt {
-            let mime_apps = mime_app_cache.get(&self.mime);
-            if !mime_apps.is_empty() {
-                settings.push(
-                    widget::settings::item::builder(fl!("open-with")).control(
-                        Element::from(
-                            widget::dropdown(
-                                mime_apps,
-                                mime_apps.iter().position(|x| x.is_default),
-                                move |index| index,
-                            )
-                            .icons(Cow::Borrowed(mime_app_cache.icons(&self.mime))),
-                        )
-                        .map(|index| {
-                            let mime_app = &mime_apps[index];
-                            Message::SetOpenWith(self.mime.clone(), mime_app.id.clone())
-                        }),
-                    ),
-                );
-            }
-        }
-
-        if let Some(metadata) = self.file_metadata() {
-            if metadata.is_dir() {
-                if let Some(children) = self.metadata.children_count() {
-                    details = details.push(widget::text::body(fl!("items", items = children)));
-                }
-                let size = match &self.dir_size {
-                    DirSize::Calculating(_) => fl!("calculating"),
-                    DirSize::Directory(size) => format_size(*size),
-                    DirSize::NotDirectory => String::new(),
-                    DirSize::Error(err) => err.clone(),
-                };
-                if !size.is_empty() {
-                    details = details.push(widget::text::body(fl!("item-size", size = size)));
-                }
-            } else {
-                details = details.push(widget::text::body(fl!(
-                    "item-size",
-                    size = format_size(metadata.len())
-                )));
-            }
-
-            let date_time_formatter = date_time_formatter(military_time);
-            let time_formatter = time_formatter(military_time);
-
-            if let Ok(time) = metadata.created() {
-                details = details.push(widget::text::body(fl!(
-                    "item-created",
-                    created = format_time(time, &date_time_formatter, &time_formatter).to_string()
-                )));
-            }
-
-            if let Ok(time) = metadata.modified() {
-                details = details.push(widget::text::body(fl!(
-                    "item-modified",
-                    modified = format_time(time, &date_time_formatter, &time_formatter).to_string()
-                )));
-            }
-
-            if let Ok(time) = metadata.accessed() {
-                details = details.push(widget::text::body(fl!(
-                    "item-accessed",
-                    accessed = format_time(time, &date_time_formatter, &time_formatter).to_string()
-                )));
-            }
-
-            #[cfg(unix)]
-            if let Some(path) = self.path_opt() {
-                use std::os::unix::fs::MetadataExt;
-
-                let mode = metadata.mode();
-
-                let user_name = uzers::get_user_by_uid(metadata.uid())
-                    .and_then(|user| user.name().to_str().map(ToOwned::to_owned))
-                    .unwrap_or_default();
-                let user_path = path.clone();
-                settings.push(
-                    widget::settings::item::builder(user_name)
-                        .description(fl!("owner"))
-                        .control(widget::dropdown(
-                            Cow::Borrowed(MODE_NAMES.as_slice()),
-                            Some(get_mode_part(mode, MODE_SHIFT_USER).try_into().unwrap()),
-                            move |selected| {
-                                Message::SetPermissions(
-                                    user_path.clone(),
-                                    set_mode_part(
-                                        mode,
-                                        MODE_SHIFT_USER,
-                                        selected.try_into().unwrap(),
-                                    ),
-                                )
-                            },
-                        )),
-                );
-
-                let group_name = uzers::get_group_by_gid(metadata.gid())
-                    .and_then(|group| group.name().to_str().map(ToOwned::to_owned))
-                    .unwrap_or_default();
-                let group_path = path.clone();
-                settings.push(
-                    widget::settings::item::builder(group_name)
-                        .description(fl!("group"))
-                        .control(widget::dropdown(
-                            Cow::Borrowed(MODE_NAMES.as_slice()),
-                            Some(get_mode_part(mode, MODE_SHIFT_GROUP).try_into().unwrap()),
-                            move |selected| {
-                                Message::SetPermissions(
-                                    group_path.clone(),
-                                    set_mode_part(
-                                        mode,
-                                        MODE_SHIFT_GROUP,
-                                        selected.try_into().unwrap(),
-                                    ),
-                                )
-                            },
-                        )),
-                );
-
-                let other_path = path.clone();
-                settings.push(widget::settings::item::builder(fl!("other")).control(
-                    widget::dropdown(
-                        Cow::Borrowed(MODE_NAMES.as_slice()),
-                        Some(get_mode_part(mode, MODE_SHIFT_OTHER).try_into().unwrap()),
-                        move |selected| {
-                            Message::SetPermissions(
-                                other_path.clone(),
-                                set_mode_part(mode, MODE_SHIFT_OTHER, selected.try_into().unwrap()),
-                            )
-                        },
-                    ),
-                ));
-            }
-        }
-
-        if let Some(path) = self.path_opt()
-            && let Ok(img) = image::image_dimensions(path)
-        {
-            let (width, height) = img;
-            details = details.push(widget::text::body(format!("{width}x{height}")));
-        }
-        column = column.push(details);
-
-        if let Some(path) = self.path_opt()
-            && self.selected
-        {
-            column = column.push(
-                widget::button::standard(fl!("open")).on_press(Message::Open(Some(path.clone()))),
-            );
-        }
-
-        if !settings.is_empty() {
-            let mut section = widget::settings::section();
-            section = section.extend(settings);
-            column = column.push(section);
-        }
-
-        column.into()
-    }
-
-    pub fn replace_view(&self, heading: String, military_time: bool) -> Element<'_, Message> {
-        let cosmic_theme::Spacing { space_xxxs, .. } = theme::active().cosmic().spacing;
-
-        let mut row = widget::row::with_capacity(2).spacing(space_xxxs);
-        row = row.push(self.preview());
-
-        let mut column = widget::column::with_capacity(3).spacing(space_xxxs);
-        column = column.push(widget::text::heading(heading));
-
-        //TODO: translate!
-        //TODO: correct display of folder size?
-        if let ItemMetadata::Path {
-            metadata,
-            children_opt,
-        } = &self.metadata
-        {
-            if metadata.is_dir() {
-                if let Some(children) = children_opt {
-                    column = column.push(widget::text::body(format!("Items: {children}")));
-                }
-            } else {
-                column = column.push(widget::text::body(format!(
-                    "Size: {}",
-                    format_size(metadata.len())
-                )));
-            }
-            if let Ok(time) = metadata.modified() {
-                let date_time_formatter = date_time_formatter(military_time);
-                let time_formatter = time_formatter(military_time);
-
-                column = column.push(widget::text::body(format!(
-                    "Last modified: {}",
-                    format_time(time, &date_time_formatter, &time_formatter)
-                )));
-            }
-        } else {
-            //TODO: other metadata
-        }
-
-        row = row.push(column);
-        row.into()
     }
 }
 
@@ -2639,9 +532,8 @@ pub struct Tab {
     pub location: Location,
     pub location_ancestors: Vec<(Location, String)>,
     pub location_title: String,
-    pub location_context_menu_point: Option<Point>,
+    /// Breadcrumb whose context menu is open, drawn as active while it shows
     pub location_context_menu_index: Option<usize>,
-    pub context_menu: Option<Point>,
     pub mode: Mode,
     pub scroll_opt: Option<AbsoluteOffset>,
     pub size_opt: Cell<Option<Size>>,
@@ -2657,7 +549,7 @@ pub struct Tab {
     pub sort_name: HeadingOptions,
     pub sort_direction: bool,
     pub gallery: bool,
-    pub(crate) parent_item_opt: Option<Item>,
+    pub(crate) parent_item_opt: Option<Box<Item>>,
     pub(crate) items_opt: Option<Vec<Item>>,
     pub dnd_hovered: Option<(Location, Instant)>,
     pub(crate) scrollable_id: widget::Id,
@@ -2669,7 +561,6 @@ pub struct Tab {
     search_context: Option<SearchContext>,
     date_time_formatter: DateTimeFormatter<fieldsets::YMDT>,
     time_formatter: DateTimeFormatter<fieldsets::T>,
-    watch_drag: bool,
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
 }
@@ -2696,45 +587,34 @@ async fn calculate_dir_size(path: &Path, controller: Controller) -> Result<u64, 
     Ok(total)
 }
 
-fn folder_name<P: AsRef<Path>>(path: P) -> (String, bool) {
-    let path = path.as_ref();
-    let mut found_home = false;
-    let name = match path.file_name() {
-        Some(name) => {
-            if path == crate::home_dir() {
-                found_home = true;
-                fl!("home")
-            } else {
-                match (get_filename_from_path(path), fs::metadata(path)) {
-                    (Ok(name), Ok(metadata)) => {
-                        let is_gvfs = fs_kind(&metadata) == FsKind::Gvfs;
-                        display_name_for_file(path, &name, is_gvfs, false)
-                    }
-                    _ => name.to_string_lossy().into_owned(),
-                }
+/// Calculate file checksums in a single pass over the file. To add another
+/// digest, hash it alongside `sha256_hasher` in the loop below and add a field
+/// to [`FileChecksums`]; the file is only read once.
+async fn calculate_checksums(path: &Path) -> Result<FileChecksums, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = File::open(&path).map_err(|e| e.to_string())?;
+        let mut sha256_hasher = Sha256::new();
+
+        let mut buffer = [0u8; 8192];
+        loop {
+            let bytes_read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if bytes_read == 0 {
+                break;
             }
+            sha256_hasher.update(&buffer[..bytes_read]);
         }
-        None => {
-            fl!("filesystem")
-        }
-    };
-    (name, found_home)
-}
 
-// parse .hidden file and return files path
-pub fn parse_hidden_file(path: &PathBuf) -> Box<[String]> {
-    let Ok(file) = File::open(path) else {
-        return Default::default();
-    };
-
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| {
-            let line = line.trim();
-            (!line.is_empty()).then_some(line.to_owned())
+        Ok(FileChecksums {
+            sha256: sha256_hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
         })
-        .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 impl Tab {
@@ -2760,8 +640,6 @@ impl Tab {
             location,
             location_ancestors,
             location_title,
-            context_menu: None,
-            location_context_menu_point: None,
             location_context_menu_index: None,
             mode: Mode::App,
             scroll_opt: None,
@@ -2790,7 +668,6 @@ impl Tab {
             search_context: None,
             date_time_formatter: date_time_formatter(config.military_time),
             time_formatter: time_formatter(config.military_time),
-            watch_drag: true,
             window_id,
             large_image_manager: LargeImageManager::new(),
         }
@@ -2813,15 +690,15 @@ impl Tab {
         let highlighted = self
             .items_opt
             .as_ref()
-            .and_then(|items| items.iter().enumerate().find(|i| i.1.highlighted))
+            .and_then(|items| items.iter().enumerate().find(|i| i.1.state.highlighted))
             .map(|(i, _)| i);
         let selected = self.selected_locations();
         for item in &mut items {
-            item.selected = false;
+            item.state.selected = false;
             if let Some(location) = &item.location_opt
                 && selected.contains(location)
             {
-                item.selected = true;
+                item.state.selected = true;
             }
         }
         self.items_opt = Some(items);
@@ -2829,14 +706,14 @@ impl Tab {
             .zip(self.items_opt.as_mut())
             .and_then(|(h, items)| items.get_mut(h))
         {
-            i.highlighted = true;
+            i.state.highlighted = true;
         }
     }
 
     pub fn cut_selected(&mut self) {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                item.cut = item.selected;
+                item.state.cut = item.state.selected;
             }
         }
     }
@@ -2844,11 +721,11 @@ impl Tab {
     pub fn refresh_cut(&mut self, locations: &[PathBuf]) {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                item.cut = false;
+                item.state.cut = false;
                 if let Some(location_path) = item.location_opt.as_ref().and_then(Location::path_opt)
                     && locations.contains(location_path)
                 {
-                    item.cut = true;
+                    item.state.cut = true;
                 }
             }
         }
@@ -2859,7 +736,7 @@ impl Tab {
             items
                 .iter()
                 .filter_map(|item| {
-                    if item.selected {
+                    if item.state.selected {
                         item.location_opt.clone()
                     } else {
                         None
@@ -2875,10 +752,10 @@ impl Tab {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
                 if !self.config.show_hidden && item.hidden {
-                    item.selected = false;
+                    item.state.selected = false;
                     continue;
                 }
-                item.selected = true;
+                item.state.selected = true;
             }
         }
     }
@@ -2888,8 +765,8 @@ impl Tab {
         let mut had_selection = false;
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                if item.selected {
-                    item.selected = false;
+                if item.state.selected {
+                    item.state.selected = false;
                     had_selection = true;
                 }
             }
@@ -2901,8 +778,8 @@ impl Tab {
         self.select_focus = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
-                item.selected = item.name == name;
-                if item.selected {
+                item.state.selected = item.name == name;
+                if item.state.selected {
                     self.select_focus = Some(i);
                 }
             }
@@ -2918,7 +795,7 @@ impl Tab {
         if let Some(ref mut items) = self.items_opt {
             // First, deselect all items
             for item in items.iter_mut() {
-                item.selected = false;
+                item.state.selected = false;
             }
 
             // Determine the start index of the search. When the index is before the currently focused item, it will be
@@ -2991,10 +868,10 @@ impl Tab {
             return None;
         };
         let search_items = after
-            .into_iter()
+            .iter_mut()
             .enumerate()
             .map(|(i, item)| (i + start, item))
-            .chain(until.into_iter().enumerate());
+            .chain(until.iter_mut().enumerate());
 
         if forward {
             Self::select_first_prefix_match(prefix_lower, search_items)
@@ -3011,8 +888,8 @@ impl Tab {
         items: impl Iterator<Item = (usize, &'a mut Item)>,
     ) -> Option<usize> {
         for (i, item) in items {
-            if item.name.to_lowercase().starts_with(&prefix) {
-                item.selected = true;
+            if item.name.to_lowercase().starts_with(prefix) {
+                item.state.selected = true;
                 return Some(i);
             }
         }
@@ -3023,11 +900,11 @@ impl Tab {
         self.select_focus = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
-                item.selected = false;
+                item.state.selected = false;
                 if let Some(path) = item.path_opt()
                     && paths.contains(path)
                 {
-                    item.selected = true;
+                    item.state.selected = true;
                     self.select_focus = Some(i);
                 }
             }
@@ -3055,8 +932,8 @@ impl Tab {
         let mut found = false;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
-                item.selected = false;
-                let pos = match item.pos_opt.get() {
+                item.state.selected = false;
+                let pos = match item.state.pos_opt.get() {
                     Some(some) => some,
                     None => continue,
                 };
@@ -3078,7 +955,7 @@ impl Tab {
                     };
                     found = true;
                 }
-                item.selected = true;
+                item.state.selected = true;
             }
         }
         found
@@ -3087,17 +964,21 @@ impl Tab {
     pub fn select_rect(&mut self, rect: Rectangle, mod_ctrl: bool, mod_shift: bool) {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                let was_overlapped = item.overlaps_drag_rect;
-                item.overlaps_drag_rect = item.rect_opt.get().is_some_and(|r| r.intersects(&rect));
+                let was_overlapped = item.state.overlaps_drag_rect;
+                item.state.overlaps_drag_rect = item
+                    .state
+                    .rect_opt
+                    .get()
+                    .is_some_and(|r| r.intersects(&rect));
 
-                item.selected = if mod_ctrl || mod_shift {
-                    if was_overlapped == item.overlaps_drag_rect {
-                        item.selected
+                item.state.selected = if mod_ctrl || mod_shift {
+                    if was_overlapped == item.state.overlaps_drag_rect {
+                        item.state.selected
                     } else {
-                        !item.selected
+                        !item.state.selected
                     }
                 } else {
-                    item.overlaps_drag_rect
+                    item.state.overlaps_drag_rect
                 };
             }
         }
@@ -3106,19 +987,27 @@ impl Tab {
     pub fn select_focus_id(&self) -> Option<widget::Id> {
         let items = self.items_opt.as_ref()?;
         let item = items.get(self.select_focus?)?;
-        Some(item.button_id.clone())
+        Some(item.state.button_id.clone())
     }
 
     fn select_focus_pos_opt(&self) -> Option<(usize, usize)> {
         let items = self.items_opt.as_ref()?;
         let item = items.get(self.select_focus?)?;
-        item.pos_opt.get()
+        item.state.pos_opt.get()
+    }
+
+    fn dehighlight_all(&mut self) {
+        if let Some(items) = self.items_opt.as_mut() {
+            for item in items.iter_mut() {
+                item.state.highlighted = false;
+            }
+        }
     }
 
     pub(crate) fn select_focus_scroll(&mut self) -> Option<AbsoluteOffset> {
         let items = self.items_opt.as_ref()?;
         let item = items.get(self.select_focus?)?;
-        let rect = item.rect_opt.get()?;
+        let rect = item.state.rect_opt.get()?;
 
         //TODO: move to function
         let visible_rect = {
@@ -3150,21 +1039,35 @@ impl Tab {
         }
     }
 
+    fn rows_per_page(&self) -> usize {
+        let viewport_height = self.item_view_size_opt.get().map_or(0.0, |s| s.height);
+        let row_height = self
+            .select_focus
+            .and_then(|i| self.items_opt.as_ref()?.get(i))
+            .and_then(|item| item.state.rect_opt.get())
+            .map_or(0.0, |r| r.height);
+        if row_height > 0.0 && viewport_height > 0.0 {
+            (viewport_height / row_height).floor() as usize
+        } else {
+            1
+        }
+    }
+
     fn select_range_start_pos_opt(&self) -> Option<(usize, usize)> {
         let items = self.items_opt.as_ref()?;
         let item = items.get(self.select_range.map(|r| r.0)?)?;
-        item.pos_opt.get()
+        item.state.pos_opt.get()
     }
 
     fn select_first_pos_opt(&self) -> Option<(usize, usize)> {
         let items = self.items_opt.as_ref()?;
         let mut first = None;
         for item in items {
-            if !item.selected {
+            if !item.state.selected {
                 continue;
             }
 
-            let (row, col) = match item.pos_opt.get() {
+            let (row, col) = match item.state.pos_opt.get() {
                 Some(some) => some,
                 None => continue,
             };
@@ -3185,11 +1088,11 @@ impl Tab {
         let items = self.items_opt.as_ref()?;
         let mut last = None;
         for item in items {
-            if !item.selected {
+            if !item.state.selected {
                 continue;
             }
 
-            let (row, col) = match item.pos_opt.get() {
+            let (row, col) = match item.state.pos_opt.get() {
                 Some(some) => some,
                 None => continue,
             };
@@ -3281,7 +1184,6 @@ impl Tab {
         self.location = location.normalize();
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
-        self.context_menu = None;
         self.edit_location = None;
         self.items_opt = None;
         //TODO: remember scroll by location?
@@ -3326,7 +1228,6 @@ impl Tab {
         let mut history_i_opt = None;
         let mod_ctrl = modifiers.contains(Modifiers::CTRL) && self.mode.multiple();
         let mod_shift = modifiers.contains(Modifiers::SHIFT) && self.mode.multiple();
-        let last_context_menu = self.context_menu;
         match message {
             Message::AddNetworkDrive => {
                 commands.push(Command::AddNetworkDrive);
@@ -3360,26 +1261,23 @@ impl Tab {
                     }
                 }
 
-                if click_i_opt != self.clicked.take() {
-                    self.context_menu = None;
-                    self.location_context_menu_index = None;
-                    if let Some(ref mut items) = self.items_opt {
-                        for (i, item) in items.iter_mut().enumerate() {
-                            if mod_ctrl {
-                                if Some(i) == click_i_opt && item.selected {
-                                    item.selected = false;
-                                    self.select_range = None;
-                                }
-                            } else if Some(i) != click_i_opt {
-                                item.selected = false;
+                if click_i_opt != self.clicked.take()
+                    && let Some(ref mut items) = self.items_opt
+                {
+                    for (i, item) in items.iter_mut().enumerate() {
+                        if mod_ctrl {
+                            if Some(i) == click_i_opt && item.state.selected {
+                                item.state.selected = false;
+                                self.select_range = None;
                             }
+                        } else if Some(i) != click_i_opt {
+                            item.state.selected = false;
                         }
                     }
                 }
             }
             Message::DragEnd => {
                 self.clicked = None;
-                self.watch_drag = true;
             }
             Message::DoubleClick(click_i_opt) => {
                 if let Some(clicked_item) = self
@@ -3404,9 +1302,7 @@ impl Tab {
             }
             Message::Click(click_i_opt) => {
                 self.selected_clicked = false;
-                self.context_menu = None;
                 self.edit_location = None;
-                self.location_context_menu_index = None;
                 if click_i_opt.is_none() {
                     self.clicked = click_i_opt;
                 }
@@ -3472,10 +1368,10 @@ impl Tab {
                                     if let Some(item) = items.get_mut(index) {
                                         if item.hidden {
                                             if self.config.show_hidden {
-                                                item.selected = true;
+                                                item.state.selected = true;
                                             }
                                         } else {
-                                            item.selected = true;
+                                            item.state.selected = true;
                                         }
                                     }
                                 }
@@ -3489,7 +1385,7 @@ impl Tab {
                     let dont_unset = mod_ctrl
                         || self.column_sort().is_some_and(|l| {
                             l.iter()
-                                .any(|&(e_i, e)| Some(e_i) == click_i_opt && e.selected)
+                                .any(|&(e_i, e)| Some(e_i) == click_i_opt && e.state.selected)
                         });
                     if let Some(ref mut items) = self.items_opt {
                         for (i, item) in items.iter_mut().enumerate() {
@@ -3506,16 +1402,16 @@ impl Tab {
                                         }
                                     }
                                 }
-                                if !item.selected {
+                                if !item.state.selected {
                                     self.clicked = click_i_opt;
-                                    item.selected = true;
+                                    item.state.selected = true;
                                 }
                                 self.select_range = Some((i, i));
                                 self.select_focus = click_i_opt;
                                 self.selected_clicked = true;
-                            } else if !dont_unset && item.selected {
+                            } else if !dont_unset && item.state.selected {
                                 self.clicked = click_i_opt;
-                                item.selected = false;
+                                item.state.selected = false;
                             }
                         }
                     }
@@ -3543,47 +1439,35 @@ impl Tab {
                 // Unhighlight all items when config changes
                 if let Some(ref mut items) = self.items_opt {
                     for item in items.iter_mut() {
-                        item.highlighted = false;
+                        item.state.highlighted = false;
                     }
                 }
             }
             Message::ContextAction(action) => {
-                // Close context menu
-                self.context_menu = None;
-
                 commands.push(Command::Action(action));
             }
             Message::RunContextAction(action) => {
-                self.context_menu = None;
-
                 commands.push(Command::RunContextAction(action));
             }
-            Message::ContextMenu(point_opt, _) => {
+            Message::RightClickBackground => {
                 self.edit_location = None;
-                self.context_menu = point_opt;
-                self.location_context_menu_index = None;
 
                 //TODO: hack for clearing selecting when right clicking empty space
-                if self.context_menu.is_some()
-                    && self.last_right_click.take().is_none()
+                if self.last_right_click.take().is_none()
                     && let Some(ref mut items) = self.items_opt
                 {
                     for item in items.iter_mut() {
-                        item.selected = false;
+                        item.state.selected = false;
                     }
                 }
             }
-            Message::LocationContextMenuPoint(point_opt) => {
-                self.context_menu = None;
-                self.location_context_menu_point = point_opt;
+            Message::Surface(action) => {
+                commands.push(Command::Surface(action));
             }
-            Message::LocationContextMenuIndex(p, index_opt) => {
-                self.context_menu = None;
-                self.location_context_menu_point = p;
-                self.location_context_menu_index = index_opt;
+            Message::LocationContextMenuIndex(index) => {
+                self.location_context_menu_index = index;
             }
             Message::LocationMenuAction(action) => {
-                self.location_context_menu_index = None;
                 let path_for_index = |ancestor_index| {
                     self.location
                         .path_opt()
@@ -3607,7 +1491,7 @@ impl Tab {
                             match item_from_path(&path, IconSizes::default()) {
                                 Ok(item) => {
                                     commands.push(Command::Preview(PreviewKind::Custom(
-                                        PreviewItem(item),
+                                        PreviewItem(Box::new(item)),
                                     )));
                                 }
                                 Err(err) => {
@@ -3633,10 +1517,7 @@ impl Tab {
                 }
             }
             Message::Drag(rect_opt) => {
-                self.watch_drag = false;
                 if let Some(rect) = rect_opt {
-                    self.context_menu = None;
-                    self.location_context_menu_index = None;
                     if self.mode.multiple() {
                         self.select_rect(rect, mod_ctrl, mod_shift);
                     }
@@ -3672,6 +1553,28 @@ impl Tab {
             }
             Message::EditLocationSubmit => {
                 if let Some(mut edit_location) = self.edit_location.take() {
+                    let typed_opt = match &edit_location.location {
+                        Location::Path(path) => path.to_str().map(str::to_string),
+                        Location::Network(uri, ..) => Some(uri.clone()),
+                        _ => None,
+                    };
+                    let mut typed_uri = false;
+                    if let Some(typed) = typed_opt {
+                        match typed.trim().parse::<url::Url>() {
+                            Ok(url) if url.scheme() != "file" && url.has_host() => {
+                                let uri = url.as_str().to_string();
+                                edit_location =
+                                    Location::Network(uri.clone(), uri, None).normalize().into();
+                                typed_uri = true;
+                            }
+                            Err(_) if matches!(edit_location.location, Location::Network(..)) => {
+                                edit_location =
+                                    Location::Path(PathBuf::from(typed)).normalize().into();
+                            }
+                            _ => {}
+                        }
+                    }
+
                     // Select first completion if current location does not exist
                     if edit_location.selected.is_none()
                         && edit_location
@@ -3687,6 +1590,9 @@ impl Tab {
                     }
 
                     cd = edit_location.resolve();
+                    if cd.is_none() && typed_uri {
+                        cd = Some(edit_location.location);
+                    }
                 }
             }
             Message::EditLocationTab => {
@@ -3696,6 +1602,9 @@ impl Tab {
             }
             Message::OpenInNewTab(path) => {
                 commands.push(Command::OpenInNewTab(path));
+            }
+            Message::ClearRecents => {
+                commands.push(Command::ClearRecents);
             }
             Message::EmptyTrash => {
                 commands.push(Command::EmptyTrash);
@@ -3707,11 +1616,14 @@ impl Tab {
                 match path.map_or_else(
                     || {
                         let items = self.items_opt.as_deref()?;
-                        items.iter().find(|&item| item.selected).and_then(|item| {
-                            let location = item.location_opt.as_ref()?;
-                            let path = location.path_opt()?;
-                            cosmic::desktop::load_desktop_file(&[language.into()], path.into())
-                        })
+                        items
+                            .iter()
+                            .find(|&item| item.state.selected)
+                            .and_then(|item| {
+                                let location = item.location_opt.as_ref()?;
+                                let path = location.path_opt()?;
+                                cosmic::desktop::load_desktop_file(&[language.into()], path.into())
+                            })
                     },
                     |path| cosmic::desktop::load_desktop_file(&[language.into()], path),
                 ) {
@@ -3742,7 +1654,7 @@ impl Tab {
                             continue;
                         }
                         if found && item.can_gallery() {
-                            pos_opt = item.pos_opt.get();
+                            pos_opt = item.state.pos_opt.get();
                             if pos_opt.is_some() {
                                 break;
                             }
@@ -3774,7 +1686,7 @@ impl Tab {
             Message::GalleryToggle => {
                 if let Some(indices) = self.column_sort() {
                     for (_, item) in &indices {
-                        if item.selected && item.can_gallery() {
+                        if item.state.selected && item.can_gallery() {
                             self.gallery = !self.gallery;
 
                             if self.gallery {
@@ -3802,6 +1714,7 @@ impl Tab {
                 }
             }
             Message::ItemDown => {
+                self.dehighlight_all();
                 if let Some(edit_location) = &mut self.edit_location {
                     edit_location.select(true);
                 } else if self.gallery {
@@ -3843,7 +1756,95 @@ impl Tab {
                     }
                 }
             }
+            Message::ItemPageDown => {
+                self.dehighlight_all();
+                if let Some((row, col)) = self.select_focus_pos_opt().or(self.select_last_pos_opt())
+                {
+                    if self.select_focus.is_none() {
+                        self.select_position(row, col, mod_shift);
+                    }
+
+                    let rows_per_page = self.rows_per_page().max(1);
+                    let target_row = row.saturating_add(rows_per_page);
+
+                    if !self.select_position(target_row, col, mod_shift) {
+                        // Fall back to the last item at or before target_row
+                        let best = self.items_opt.as_ref().and_then(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.state.pos_opt.get())
+                                .filter(|(r, _)| *r <= target_row)
+                                .max()
+                        });
+                        if let Some((best_row, best_col)) = best {
+                            self.select_position(best_row, best_col, mod_shift);
+                        }
+                    }
+                } else {
+                    self.select_position(0, 0, mod_shift);
+                }
+                if let Some(offset) = self.select_focus_scroll() {
+                    commands.push(Command::Iced(
+                        scrollable::scroll_to(
+                            self.scrollable_id.clone(),
+                            AbsoluteOffset {
+                                x: Some(offset.x),
+                                y: Some(offset.y),
+                            },
+                        )
+                        .into(),
+                    ));
+                }
+                if let Some(id) = self.select_focus_id() {
+                    commands.push(Command::Iced(widget::button::focus(id).into()));
+                }
+            }
+            Message::ItemPageUp => {
+                self.dehighlight_all();
+                if let Some((row, col)) =
+                    self.select_focus_pos_opt().or(self.select_first_pos_opt())
+                {
+                    if self.select_focus.is_none() {
+                        self.select_position(row, col, mod_shift);
+                    }
+
+                    let rows_per_page = self.rows_per_page().max(1);
+                    let target_row = row.saturating_sub(rows_per_page);
+
+                    if !self.select_position(target_row, col, mod_shift) {
+                        // Fall back to the first item at or after target_row
+                        let best = self.items_opt.as_ref().and_then(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.state.pos_opt.get())
+                                .filter(|(r, _)| *r >= target_row)
+                                .min()
+                        });
+                        if let Some((best_row, best_col)) = best {
+                            self.select_position(best_row, best_col, mod_shift);
+                        }
+                    }
+                } else {
+                    self.select_position(0, 0, mod_shift);
+                }
+                if let Some(offset) = self.select_focus_scroll() {
+                    commands.push(Command::Iced(
+                        scrollable::scroll_to(
+                            self.scrollable_id.clone(),
+                            AbsoluteOffset {
+                                x: Some(offset.x),
+                                y: Some(offset.y),
+                            },
+                        )
+                        .into(),
+                    ));
+                }
+                if let Some(id) = self.select_focus_id() {
+                    commands.push(Command::Iced(widget::button::focus(id).into()));
+                }
+            }
             Message::ItemLeft => {
+                self.dehighlight_all();
                 if self.gallery {
                     commands.append(&mut self.update(Message::GalleryPrevious, modifiers));
                 } else {
@@ -3865,7 +1866,7 @@ impl Tab {
                                 let mut col = 0;
                                 if let Some(ref items) = self.items_opt {
                                     for item in items {
-                                        match item.pos_opt.get() {
+                                        match item.state.pos_opt.get() {
                                             Some((item_row, item_col)) if item_row == row => {
                                                 col = col.max(item_col);
                                             }
@@ -3902,6 +1903,7 @@ impl Tab {
                 }
             }
             Message::ItemRight => {
+                self.dehighlight_all();
                 if self.gallery {
                     commands.append(&mut self.update(Message::GalleryNext, modifiers));
                 } else {
@@ -3943,6 +1945,7 @@ impl Tab {
                 }
             }
             Message::ItemUp => {
+                self.dehighlight_all();
                 if let Some(edit_location) = &mut self.edit_location {
                     edit_location.select(false);
                 } else if self.gallery {
@@ -4035,7 +2038,7 @@ impl Tab {
                             mode: &Mode,
                             is_only_one_selected: bool,
                         ) -> ResolveResult {
-                            if !item.selected {
+                            if !item.state.selected {
                                 return ResolveResult::Skip;
                             }
 
@@ -4073,7 +2076,7 @@ impl Tab {
                         }
                         let mut open_files = Vec::new();
                         if let Some(items) = self.items_opt.as_ref() {
-                            let selected_count = items.iter().filter(|i| i.selected).count();
+                            let selected_count = items.iter().filter(|i| i.state.selected).count();
 
                             for item in items.iter() {
                                 match resolve_item(item, &self.mode, selected_count == 1) {
@@ -4115,11 +2118,11 @@ impl Tab {
                 }
                 if let Some(ref mut items) = self.items_opt
                     && !click_i_opt
-                        .is_some_and(|click_i| items.get(click_i).is_some_and(|x| x.selected))
+                        .is_some_and(|click_i| items.get(click_i).is_some_and(|x| x.state.selected))
                 {
                     // If item not selected, clear selection on other items
                     for (i, item) in items.iter_mut().enumerate() {
-                        item.selected = Some(i) == click_i_opt;
+                        item.state.selected = Some(i) == click_i_opt;
                     }
                 }
                 //TODO: hack for clearing selecting when right clicking empty space
@@ -4131,7 +2134,7 @@ impl Tab {
                 } else {
                     if let Some(ref mut items) = self.items_opt {
                         for (i, item) in items.iter_mut().enumerate() {
-                            item.selected = i == click_i;
+                            item.state.selected = i == click_i;
                         }
                         self.select_range = Some((click_i, click_i));
                     }
@@ -4154,15 +2157,13 @@ impl Tab {
                 }
             }
             Message::HighlightDeactivate(i) => {
-                self.watch_drag = true;
                 if let Some(item) = self.items_opt.as_mut().and_then(|f| f.get_mut(i)) {
-                    item.highlighted = false;
+                    item.state.highlighted = false;
                 }
             }
             Message::HighlightActivate(i) => {
-                self.watch_drag = true;
                 if let Some(item) = self.items_opt.as_mut().and_then(|f| f.get_mut(i)) {
-                    item.highlighted = true;
+                    item.state.highlighted = true;
                 }
             }
             Message::Resize(viewport) => {
@@ -4186,7 +2187,6 @@ impl Tab {
             }
             Message::Scroll(viewport) => {
                 self.scroll_opt = Some(viewport.absolute_offset());
-                self.watch_drag = true;
             }
             Message::ScrollTab(scroll_speed) => {
                 commands.push(Command::Iced(
@@ -4303,7 +2303,10 @@ impl Tab {
             }
             Message::SelectLast => {
                 if let Some(ref items) = self.items_opt
-                    && let Some(last_pos) = items.iter().filter_map(|item| item.pos_opt.get()).max()
+                    && let Some(last_pos) = items
+                        .iter()
+                        .filter_map(|item| item.state.pos_opt.get())
+                        .max()
                     && self.select_position(last_pos.0, last_pos.1, mod_shift)
                 {
                     if let Some(offset) = self.select_focus_scroll() {
@@ -4332,24 +2335,20 @@ impl Tab {
             Message::ShiftPermissions(path_mode_opt, shift, bits) => match path_mode_opt {
                 Some((path, mode)) => commands.push(Command::SetPermissions(
                     path,
-                    set_mode_part(mode, shift, bits.try_into().unwrap()),
+                    set_mode_part(mode, shift, bits),
                 )),
                 // Shift permissions on all selected items
                 None => {
                     let mut permissions = Vec::new();
                     for item in self.items_opt().map_or(Vec::new(), |items| {
-                        items.iter().filter(|item| item.selected).collect()
+                        items.iter().filter(|item| item.state.selected).collect()
                     }) {
                         #[cfg(unix)]
                         if let (Some(path), Some(mode)) = (
                             item.path_opt(),
-                            item.file_metadata()
-                                .and_then(|metadata| Some(metadata.mode())),
+                            item.file_metadata().map(|metadata| metadata.mode()),
                         ) {
-                            permissions.push((
-                                path.clone(),
-                                set_mode_part(mode, shift, bits.try_into().unwrap()),
-                            ));
+                            permissions.push((path.clone(), set_mode_part(mode, shift, bits)));
                         }
                     }
                     commands.push(Command::SetMultiplePermissions(permissions));
@@ -4385,14 +2384,14 @@ impl Tab {
                         if item.location_opt.as_ref() == Some(&location) {
                             let handle_opt = match &thumbnail {
                                 ItemThumbnail::NotImage => None,
-                                ItemThumbnail::Image(handle, _) => Some(widget::icon::Handle {
-                                    symbolic: false,
-                                    data: widget::icon::Data::Image(handle.clone()),
-                                }),
-                                ItemThumbnail::Svg(handle) => Some(widget::icon::Handle {
-                                    symbolic: false,
-                                    data: widget::icon::Data::Svg(handle.clone()),
-                                }),
+                                ItemThumbnail::Image(handle, _) => Some(widget::icon::Handle::new(
+                                    false,
+                                    widget::icon::Data::Image(handle.clone()),
+                                )),
+                                ItemThumbnail::Svg(handle) => Some(widget::icon::Handle::new(
+                                    false,
+                                    widget::icon::Data::Svg(handle.clone()),
+                                )),
                                 //TODO: text thumbnails?
                                 ItemThumbnail::Text(_text) => None,
                             };
@@ -4523,6 +2522,66 @@ impl Tab {
                     }
                 }
             }
+            #[cfg(feature = "gvfs")]
+            Message::DirectoryChildren(path, children) => {
+                if let Some(ref mut items) = self.items_opt {
+                    for item in items.iter_mut() {
+                        if item.path_opt() == Some(&path) {
+                            if let ItemMetadata::GvfsPath { children_opt, .. } = &mut item.metadata
+                            {
+                                *children_opt = Some(children);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Message::Checksums(path, checksum_state) => {
+                let location = Location::Path(path);
+                if let Some(ref mut item) = self.parent_item_opt
+                    && item.location_opt.as_ref() == Some(&location)
+                {
+                    item.state.checksums = checksum_state.clone();
+                }
+                if let Some(ref mut items) = self.items_opt {
+                    for item in items.iter_mut() {
+                        if item.location_opt.as_ref() == Some(&location) {
+                            item.state.checksums = checksum_state;
+                            break;
+                        }
+                    }
+                }
+            }
+            Message::CalculateChecksums(path) => {
+                let location = Location::Path(path.clone());
+                if let Some(ref mut item) = self.parent_item_opt
+                    && item.location_opt.as_ref() == Some(&location)
+                {
+                    item.state.checksums = ChecksumState::Calculating;
+                }
+                if let Some(ref mut items) = self.items_opt {
+                    for item in items.iter_mut() {
+                        if item.location_opt.as_ref() == Some(&location) {
+                            item.state.checksums = ChecksumState::Calculating;
+                            break;
+                        }
+                    }
+                }
+                commands.push(Command::Iced(
+                    cosmic::Task::future(async move {
+                        match calculate_checksums(&path).await {
+                            Ok(checksums) => {
+                                Message::Checksums(path, ChecksumState::Calculated(checksums))
+                            }
+                            Err(err) => Message::Checksums(path, ChecksumState::Error(err)),
+                        }
+                    })
+                    .into(),
+                ));
+            }
+            Message::CopyChecksum(value) => {
+                commands.push(Command::Iced(cosmic::iced::clipboard::write(value).into()));
+            }
         }
 
         // Scroll to top if needed
@@ -4583,16 +2642,6 @@ impl Tab {
             }
         }
 
-        // Update context menu popup
-        if self.context_menu != last_context_menu {
-            if last_context_menu.is_some() {
-                commands.push(Command::ContextMenu(None, self.window_id));
-            }
-            if let Some(point) = self.context_menu {
-                commands.push(Command::ContextMenu(Some(point), self.window_id));
-            }
-        }
-
         commands
     }
 
@@ -4628,9 +2677,9 @@ impl Tab {
                                 (false, metadata.len())
                             }
                         }
-                        ItemMetadata::Trash { metadata, .. } => match metadata.size {
-                            trash::TrashItemSize::Entries(entries) => (true, entries as u64),
-                            trash::TrashItemSize::Bytes(bytes) => (false, bytes),
+                        ItemMetadata::Trash { size, .. } => match size {
+                            TrashItemSize::Entries(entries) => (true, *entries as u64),
+                            TrashItemSize::Bytes(bytes) => (false, *bytes),
                         },
                         ItemMetadata::SimpleDir { entries } => (true, *entries),
                         ItemMetadata::SimpleFile { size } => (false, *size),
@@ -4638,11 +2687,15 @@ impl Tab {
                         ItemMetadata::GvfsPath {
                             size_opt,
                             children_opt,
+                            is_dir,
                             ..
-                        } => match children_opt {
-                            Some(child_count) => (true, *child_count as u64),
-                            None => (false, size_opt.unwrap_or_default()),
-                        },
+                        } => {
+                            if *is_dir {
+                                (true, children_opt.unwrap_or_default() as u64)
+                            } else {
+                                (false, size_opt.unwrap_or_default())
+                            }
+                        }
                     };
                     let (a_is_entry, a_size) = get_size(a.1);
                     let (b_is_entry, b_size) = get_size(b.1);
@@ -4689,7 +2742,7 @@ impl Tab {
             }
             HeadingOptions::TrashedOn => {
                 let time_deleted = |x: &Item| match &x.metadata {
-                    ItemMetadata::Trash { entry, .. } => Some(entry.time_deleted),
+                    ItemMetadata::Trash { entry, .. } => entry.time_deleted,
                     _ => None,
                 };
 
@@ -4765,7 +2818,7 @@ impl Tab {
             space_xs,
             space_m,
             ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         //TODO: display error messages when image not found?
         let mut name_opt = None;
@@ -4851,9 +2904,11 @@ impl Tab {
                 }
                 ItemThumbnail::Text(text) => {
                     element_opt = Some(
-                        widget::container(widget::text_editor(text).padding(space_xxs).class(
-                            cosmic::theme::iced::TextEditor::Custom(Box::new(text_editor_class)),
-                        ))
+                        widget::container(
+                            widget::text_editor::text_editor(text)
+                                .padding(space_xxs)
+                                .style(text_editor_class),
+                        )
                         .center(Length::Fill)
                         .into(),
                     );
@@ -4963,7 +3018,7 @@ impl Tab {
             space_s,
             space_m,
             ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         let size = self.size_opt.get().unwrap_or(Size::new(0.0, 0.0));
 
@@ -5197,31 +3252,20 @@ impl Tab {
                     }
 
                     let location = self.location.with_path(ancestor.to_path_buf());
-                    let mut mouse_area = crate::mouse_area::MouseArea::new(
+                    let mouse_area = crate::mouse_area::MouseArea::new(
                         widget::button::custom(row)
                             .padding(space_xxxs)
-                            .class(theme::Button::Link)
+                            .class(if self.location_context_menu_index == Some(index) {
+                                theme::Button::LinkActive
+                            } else {
+                                theme::Button::Link
+                            })
                             .on_press(if ancestor == path {
                                 Message::EditLocation(Some(self.location.clone().into()))
                             } else {
                                 Message::Location(location.clone())
                             }),
                     );
-
-                    if self.location_context_menu_index.is_some() {
-                        mouse_area = mouse_area
-                            .on_right_press(move |point_opt| {
-                                Message::LocationContextMenuIndex(point_opt, None)
-                            })
-                            .wayland_on_right_press_window_position();
-                    } else {
-                        mouse_area = mouse_area
-                            .on_right_press_no_capture()
-                            .on_right_press(move |point_opt| {
-                                Message::LocationContextMenuIndex(point_opt, Some(index))
-                            })
-                            .wayland_on_right_press_window_position();
-                    }
 
                     let mouse_area = if let Location::Path(_) = &self.location {
                         mouse_area
@@ -5230,7 +3274,16 @@ impl Tab {
                         mouse_area
                     };
 
-                    children.push(self.dnd_dest(&location, mouse_area));
+                    // Each breadcrumb carries the menu for its own ancestor index
+                    let mut context_menu =
+                        widget::context_menu(mouse_area, Some(menu::location_context_menu(index)))
+                            .on_open(Message::LocationContextMenuIndex(Some(index)))
+                            .on_close(Message::LocationContextMenuIndex(None))
+                            .on_surface_action(Message::Surface);
+                    if let Some(window_id) = self.window_id {
+                        context_menu = context_menu.window_id(window_id);
+                    }
+                    children.push(self.dnd_dest(&location, context_menu));
 
                     if found_home || overflow {
                         break;
@@ -5281,24 +3334,11 @@ impl Tab {
             column = column.push(heading_rule);
         }
 
-        let mouse_area = crate::mouse_area::MouseArea::new(column)
-            .on_right_press(Message::LocationContextMenuPoint);
-
-        let mut popover = widget::popover(mouse_area);
-        if let (Some(point), Some(index)) = (
-            self.location_context_menu_point,
-            self.location_context_menu_index,
-        ) {
-            popover = popover
-                .popup(menu::location_context_menu(index))
-                .position(widget::popover::Position::Point(point));
-        }
-
-        popover.into()
+        column.into()
     }
 
     pub fn empty_view(&self, has_hidden: bool) -> Element<'_, Message> {
-        let cosmic_theme::Spacing { space_xxs, .. } = theme::active().cosmic().spacing;
+        let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
 
         mouse_area::MouseArea::new(widget::column::with_children([widget::container(
             match self.mode {
@@ -5338,7 +3378,7 @@ impl Tab {
             space_xxs,
             space_xxxs,
             ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         let TabConfig {
             show_hidden,
@@ -5421,12 +3461,12 @@ impl Tab {
             let mut grid_elements = Vec::new();
             for &(i, item) in &items {
                 if !show_hidden && item.hidden {
-                    item.pos_opt.set(None);
-                    item.rect_opt.set(None);
+                    item.state.pos_opt.set(None);
+                    item.state.rect_opt.set(None);
                     hidden += 1;
                     continue;
                 }
-                item.pos_opt.set(Some((row, col)));
+                item.state.pos_opt.set(Some((row, col)));
                 let item_rect = Rectangle::new(
                     Point::new(
                         (col * (item_width + column_spacing as usize) + space_xxs as usize) as f32,
@@ -5434,7 +3474,7 @@ impl Tab {
                     ),
                     Size::new(item_width as f32, item_height as f32),
                 );
-                item.rect_opt.set(Some(item_rect));
+                item.state.rect_opt.set(Some(item_rect));
 
                 //TODO: error if the row or col is already set?
                 while grid_elements.len() <= row {
@@ -5448,14 +3488,13 @@ impl Tab {
                         widget::button::custom(
                             widget::icon::icon(item.icon_handle_grid.clone())
                                 .content_fit(ContentFit::Contain)
-                                .size(icon_sizes.grid())
-                                .width(Length::Shrink),
+                                .size(icon_sizes.grid()),
                         )
                         .padding(space_xxxs)
                         .class(button_style(
-                            item.selected,
-                            item.highlighted,
-                            item.cut,
+                            item.state.selected,
+                            item.state.highlighted,
+                            item.state.cut,
                             false,
                             false,
                             false,
@@ -5463,12 +3502,12 @@ impl Tab {
                         .into(),
                         widget::tooltip(
                             widget::button::custom(Item::grid_display_name(&item.display_name))
-                                .id(item.button_id.clone())
+                                .id(item.state.button_id.clone())
                                 .padding([0, space_xxxs])
                                 .class(button_style(
-                                    item.selected,
-                                    item.highlighted,
-                                    item.cut,
+                                    item.state.selected,
+                                    item.state.highlighted,
+                                    item.state.cut,
                                     true,
                                     true,
                                     matches!(self.mode, Mode::Desktop),
@@ -5484,18 +3523,13 @@ impl Tab {
                         .height(Length::Fixed(item_height as f32))
                         .width(Length::Fixed(item_width as f32));
                     for button in buttons {
-                        if self.context_menu.is_some() {
-                            column = column.push(button);
-                        } else {
-                            column = column.push(
-                                mouse_area::MouseArea::new(button)
-                                    .on_right_press_no_capture()
-                                    .wayland_on_right_press_window_position()
-                                    .on_right_press(move |point_opt| {
-                                        Message::RightClick(point_opt, Some(i))
-                                    }),
-                            );
-                        }
+                        column = column.push(
+                            mouse_area::MouseArea::new(button)
+                                .on_right_press_no_capture()
+                                .on_right_press(move |point_opt| {
+                                    Message::RightClick(point_opt, Some(i))
+                                }),
+                        );
                     }
 
                     let column: Element<Message> =
@@ -5505,7 +3539,7 @@ impl Tab {
                             column.into()
                         };
 
-                    if item.selected {
+                    if item.state.selected {
                         dnd_items.push((i, (row, col), item));
                         drag_w_i = drag_w_i.min(col);
                         drag_n_i = drag_n_i.min(row);
@@ -5569,7 +3603,7 @@ impl Tab {
             {
                 let mut max_bottom = 0;
                 for (_, item) in items {
-                    if let Some(rect) = item.rect_opt.get() {
+                    if let Some(rect) = item.state.rect_opt.get() {
                         let bottom = (rect.y + rect.height).ceil() as usize;
                         if bottom > max_bottom {
                             max_bottom = bottom;
@@ -5620,9 +3654,9 @@ impl Tab {
                             .on_press(Message::Click(Some(*i)))
                             .padding(space_xxxs)
                             .class(button_style(
-                                item.selected,
-                                item.highlighted,
-                                item.cut,
+                                item.state.selected,
+                                item.state.highlighted,
+                                item.state.cut,
                                 false,
                                 false,
                                 false,
@@ -5630,13 +3664,13 @@ impl Tab {
                             widget::button::custom(Item::grid_display_name(
                                 item.display_name.clone(),
                             ))
-                            .id(item.button_id.clone())
+                            .id(item.state.button_id.clone())
                             .on_press(Message::Click(Some(*i)))
                             .padding([0, space_xxxs])
                             .class(button_style(
-                                item.selected,
-                                item.highlighted,
-                                item.cut,
+                                item.state.selected,
+                                item.state.highlighted,
+                                item.state.cut,
                                 true,
                                 true,
                                 false,
@@ -5662,15 +3696,13 @@ impl Tab {
             Element::from(dnd_grid)
         });
 
-        let mut mouse_area = mouse_area::MouseArea::new(column.width(Length::Fill))
+        let mouse_area = mouse_area::MouseArea::new(column.width(Length::Fill))
             .on_press(|_| Message::Click(None))
             .on_auto_scroll(Message::AutoScroll)
+            .on_drag(move |rect_opt| self.on_drag(rect_opt))
             .on_drag_end(|_| Message::DragEnd)
             .show_drag_rect(self.mode.multiple())
             .on_release(|_| Message::ClickRelease(None));
-        if self.watch_drag {
-            mouse_area = mouse_area.on_drag(Message::Drag);
-        }
 
         (drag_list, mouse_area.into(), true)
     }
@@ -5684,7 +3716,7 @@ impl Tab {
     ) {
         let cosmic_theme::Spacing {
             space_s, space_xxs, ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         let TabConfig {
             show_hidden,
@@ -5734,8 +3766,8 @@ impl Tab {
             let mut hidden = 0;
             for (i, item) in items {
                 if item.hidden && !show_hidden {
-                    item.pos_opt.set(None);
-                    item.rect_opt.set(None);
+                    item.state.pos_opt.set(None);
+                    item.state.rect_opt.set(None);
                     hidden += 1;
                     continue;
                 }
@@ -5746,12 +3778,12 @@ impl Tab {
                     y += 1.0;
                 }
 
-                item.pos_opt.set(Some((count, 0)));
+                item.state.pos_opt.set(Some((count, 0)));
                 let item_rect = Rectangle::new(
                     Point::new(f32::from(space_s), y),
                     Size::new(size.width - f32::from(2 * space_s), f32::from(row_height)),
                 );
-                item.rect_opt.set(Some(item_rect));
+                item.state.rect_opt.set(Some(item_rect));
 
                 // Only build elements if visible (for performance)
                 let button_row = if item_rect.intersects(&visible_rect) {
@@ -5760,13 +3792,10 @@ impl Tab {
                             Ok(time) => self.format_time(time).to_string(),
                             Err(_) => String::new(),
                         },
-                        ItemMetadata::Trash { entry, .. } => FormatTime::from_secs(
-                            entry.time_deleted,
-                            &self.date_time_formatter,
-                            &self.time_formatter,
-                        )
-                        .map(|t| t.to_string())
-                        .unwrap_or_default(),
+                        ItemMetadata::Trash { entry, .. } => match entry.time_deleted {
+                            Some(time) => self.format_time(time).to_string(),
+                            None => String::new(),
+                        },
                         #[cfg(feature = "gvfs")]
                         ItemMetadata::GvfsPath { .. } => match item.metadata.modified() {
                             Some(mtime) => self.format_time(mtime).to_string(),
@@ -5795,16 +3824,16 @@ impl Tab {
                                 format_size(metadata.len())
                             }
                         }
-                        ItemMetadata::Trash { metadata, .. } => match metadata.size {
-                            trash::TrashItemSize::Entries(entries) => {
+                        ItemMetadata::Trash { size, .. } => match size {
+                            TrashItemSize::Entries(entries) => {
                                 //TODO: translate
-                                if entries == 1 {
+                                if *entries == 1 {
                                     format!("{entries} item")
                                 } else {
                                     format!("{entries} items")
                                 }
                             }
-                            trash::TrashItemSize::Bytes(bytes) => format_size(bytes),
+                            TrashItemSize::Bytes(bytes) => format_size(*bytes),
                         },
                         ItemMetadata::SimpleDir { entries } => {
                             //TODO: translate
@@ -5819,17 +3848,21 @@ impl Tab {
                         ItemMetadata::GvfsPath {
                             size_opt,
                             children_opt,
+                            is_dir,
                             ..
-                        } => match children_opt {
-                            Some(child_count) => {
-                                if *child_count == 1 {
-                                    format!("{child_count} item")
-                                } else {
-                                    format!("{child_count} items")
+                        } => {
+                            if *is_dir {
+                                // Children are not counted on remote filesystems
+                                match children_opt {
+                                    //TODO: translate
+                                    Some(1) => "1 item".to_string(),
+                                    Some(child_count) => format!("{child_count} items"),
+                                    None => String::new(),
                                 }
+                            } else {
+                                format_size(size_opt.unwrap_or_default())
                             }
-                            None => format_size(size_opt.unwrap_or_default()),
-                        },
+                        }
                     };
 
                     let row = if condensed {
@@ -5856,11 +3889,18 @@ impl Tab {
                                 .size(icon_size)
                                 .into(),
                             widget::column::with_children([
-                                Item::list_display_name(item.display_name.clone()).into(),
+                                Item::list_display_name(item.display_name.clone())
+                                    .ellipsize(text::Ellipsize::Middle(
+                                        text::EllipsizeHeightLimit::Lines(1),
+                                    ))
+                                    .into(),
                                 widget::text::caption(match item.path_opt() {
                                     Some(path) => path.display().to_string(),
                                     None => String::new(),
                                 })
+                                .ellipsize(text::Ellipsize::Middle(
+                                    text::EllipsizeHeightLimit::Lines(1),
+                                ))
                                 .into(),
                             ])
                             .width(Length::Fill)
@@ -5896,39 +3936,33 @@ impl Tab {
                         .spacing(space_xxs)
                     };
 
-                    let button = |row| {
-                        let mouse_area = crate::mouse_area::MouseArea::new(
-                            widget::button::custom(row)
-                                .width(Length::Fill)
-                                .id(item.button_id.clone())
-                                .padding([0, space_xxs])
-                                .class(button_style(
-                                    item.selected,
-                                    item.highlighted,
-                                    item.cut,
-                                    true,
-                                    true,
-                                    false,
-                                )),
-                        )
-                        .on_press(move |_| Message::Click(Some(i)))
-                        .on_double_click(move |_| Message::DoubleClick(Some(i)))
-                        .on_release(move |_| Message::ClickRelease(Some(i)))
-                        .on_middle_press(move |_| Message::MiddleClick(i))
-                        .on_enter(move || Message::HighlightActivate(i))
-                        .on_exit(move || Message::HighlightDeactivate(i));
+                    let button =
+                        |row| {
+                            let mouse_area = crate::mouse_area::MouseArea::new(
+                                widget::button::custom(row)
+                                    .width(Length::Fill)
+                                    .id(item.state.button_id.clone())
+                                    .padding([0, space_xxs])
+                                    .class(button_style(
+                                        item.state.selected,
+                                        item.state.highlighted,
+                                        item.state.cut,
+                                        true,
+                                        true,
+                                        false,
+                                    )),
+                            )
+                            .on_press(move |_| Message::Click(Some(i)))
+                            .on_double_click(move |_| Message::DoubleClick(Some(i)))
+                            .on_release(move |_| Message::ClickRelease(Some(i)))
+                            .on_middle_press(move |_| Message::MiddleClick(i))
+                            .on_enter(move || Message::HighlightActivate(i))
+                            .on_exit(move || Message::HighlightDeactivate(i));
 
-                        if self.context_menu.is_some() {
-                            mouse_area
-                        } else {
-                            mouse_area
-                                .on_right_press_no_capture()
-                                .wayland_on_right_press_window_position()
-                                .on_right_press(move |point_opt| {
-                                    Message::RightClick(point_opt, Some(i))
-                                })
-                        }
-                    };
+                            mouse_area.on_right_press_no_capture().on_right_press(
+                                move |point_opt| Message::RightClick(point_opt, Some(i)),
+                            )
+                        };
 
                     let button_row = button(row.into());
                     let button_row: Element<_> = if item.metadata.is_dir()
@@ -5939,8 +3973,8 @@ impl Tab {
                         button_row.into()
                     };
 
-                    if item.selected || !drag_items.is_empty() {
-                        let dnd_row = if !item.selected {
+                    if item.state.selected || !drag_items.is_empty() {
+                        let dnd_row = if !item.state.selected {
                             Element::from(
                                 space::vertical().height(Length::Fixed(f32::from(row_height))),
                             )
@@ -5968,11 +4002,18 @@ impl Tab {
                                     .size(icon_size)
                                     .into(),
                                 widget::column::with_children([
-                                    Item::list_display_name(item.display_name.clone()).into(),
+                                    Item::list_display_name(item.display_name.clone())
+                                        .ellipsize(text::Ellipsize::Middle(
+                                            text::EllipsizeHeightLimit::Lines(1),
+                                        ))
+                                        .into(),
                                     widget::text::caption(match item.path_opt() {
                                         Some(path) => path.display().to_string(),
                                         None => String::new(),
                                     })
+                                    .ellipsize(text::Ellipsize::Middle(
+                                        text::EllipsizeHeightLimit::Lines(1),
+                                    ))
                                     .into(),
                                 ])
                                 .width(Length::Fill)
@@ -6007,7 +4048,7 @@ impl Tab {
                             .spacing(space_xxs)
                             .into()
                         };
-                        if item.selected {
+                        if item.state.selected {
                             drag_items.push(
                                 widget::container(button(dnd_row))
                                     .width(Length::Shrink)
@@ -6056,16 +4097,14 @@ impl Tab {
         let drag_col = (!drag_items.is_empty())
             .then(|| Element::from(widget::column::with_children(drag_items)));
 
-        let mut mouse_area = mouse_area::MouseArea::new(column.padding([0, space_s]))
+        let mouse_area = mouse_area::MouseArea::new(column.padding([0, space_s]))
             .with_id(Id::new("list-view"))
             .on_press(|_| Message::Click(None))
             .on_auto_scroll(Message::AutoScroll)
+            .on_drag(move |rect_opt| self.on_drag(rect_opt))
             .on_drag_end(|_| Message::DragEnd)
             .show_drag_rect(self.mode.multiple())
             .on_release(|_| Message::ClickRelease(None));
-        if self.watch_drag {
-            mouse_area = mouse_area.on_drag(Message::Drag);
-        }
 
         (drag_col, mouse_area.into(), true)
     }
@@ -6086,7 +4125,7 @@ impl Tab {
             space_xxs,
             space_xs,
             ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         let location_view_opt = if matches!(self.mode, Mode::Desktop) {
             None
@@ -6105,7 +4144,7 @@ impl Tab {
                 items
                     .iter()
                     .filter_map(|item| {
-                        if item.selected {
+                        if item.state.selected {
                             item.path_opt().cloned()
                         } else {
                             None
@@ -6152,51 +4191,47 @@ impl Tab {
             .on_back_press(move |_point_opt| Message::GoPrevious)
             .on_forward_press(move |_point_opt| Message::GoNext)
             .on_scroll(|delta| respond_to_scroll_direction(delta, modifiers))
-            .on_right_press(move |p| {
-                Message::ContextMenu(
-                    if self.context_menu.is_some() { None } else { p },
-                    self.window_id,
-                )
-            })
-            .wayland_on_right_press_window_position();
+            .on_right_press(|_| Message::RightClickBackground);
 
-        let mut popover = widget::popover(mouse_area);
-        if let Some(point) = self.context_menu
-            && (!cfg!(feature = "wayland") || !crate::is_wayland())
-        {
-            let context_menu = menu::context_menu(
+        let items_area: Element<'_, Message> = if can_scroll {
+            // FIXME: new responsive widget will remove the state from the scrollable
+            // id_container with custom id forces the state to be extracted in a diff
+            // pre-processing step
+            widget::id_container(
+                widget::scrollable(mouse_area)
+                    .id(self.scrollable_id.clone())
+                    .on_scroll(Message::Scroll)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                widget::Id::new(format!("{}-scrollable", self.scrollable_id)),
+            )
+            .into()
+        } else {
+            mouse_area.into()
+        };
+
+        // Wrap the scrollable, not its content, so the popup anchors in window coordinates
+        let mut context_menu = widget::context_menu(
+            items_area,
+            Some(menu::context_menu(
                 self,
                 key_binds,
                 modifiers,
                 clipboard_paste_available,
                 context_actions,
-            );
-            popover = popover
-                .popup(context_menu)
-                .position(widget::popover::Position::Point(point));
+            )),
+        )
+        .item_width(cosmic::widget::menu::ItemWidth::Uniform(360))
+        .on_surface_action(Message::Surface);
+        if let Some(window_id) = self.window_id {
+            context_menu = context_menu.window_id(window_id);
         }
 
         let mut tab_column = widget::column::with_capacity(3);
         if let Some(location_view) = location_view_opt {
             tab_column = tab_column.push(location_view);
         }
-        if can_scroll {
-            tab_column = tab_column.push(
-                // FIXME: new responsive widget will remove the state from the scrollable
-                // id_container with custom id forces the state to be extracted in a diff
-                // pre-processing step
-                widget::id_container(
-                    widget::scrollable(popover)
-                        .id(self.scrollable_id.clone())
-                        .on_scroll(Message::Scroll)
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    widget::Id::new(format!("{}-scrollable", self.scrollable_id)),
-                ),
-            );
-        } else {
-            tab_column = tab_column.push(popover);
-        }
+        tab_column = tab_column.push(context_menu);
         match &self.location {
             Location::Trash | Location::Search(SearchLocation::Trash, ..) => {
                 if let Some(items) = self.items_opt()
@@ -6207,6 +4242,24 @@ impl Tab {
                             widget::space::horizontal().into(),
                             widget::button::standard(fl!("empty-trash"))
                                 .on_press(Message::EmptyTrash)
+                                .into(),
+                        ]))
+                        .padding([space_xxs, space_xs])
+                        .layer(cosmic_theme::Layer::Primary)
+                        .apply(widget::container)
+                        .padding([0, 0, 7, 0]),
+                    );
+                }
+            }
+            Location::Recents | Location::Search(SearchLocation::Recents, ..) => {
+                if let Some(items) = self.items_opt()
+                    && !items.is_empty()
+                {
+                    tab_column = tab_column.push(
+                        widget::layer_container(widget::row::with_children([
+                            widget::space::horizontal().into(),
+                            widget::button::standard(fl!("clear-recents-history"))
+                                .on_press(Message::ClearRecents)
                                 .into(),
                         ]))
                         .padding([space_xxs, space_xs])
@@ -6282,7 +4335,7 @@ impl Tab {
             space_xxxs,
             space_m,
             ..
-        } = theme::active().cosmic().spacing;
+        } = theme::spacing();
 
         let mut column = widget::column::with_capacity(4).spacing(space_m);
 
@@ -6310,7 +4363,7 @@ impl Tab {
             items
                 .iter()
                 .filter(|item| {
-                    if item.selected {
+                    if item.state.selected {
                         item.location_opt
                             .as_ref()
                             .and_then(Location::path_opt)
@@ -6415,33 +4468,35 @@ impl Tab {
 
         let mut settings = Vec::new();
         // Only allow modifying open-with if all mime types are the same
-        if mime_types.len() == 1 {
-            if let Some(mime) = mime_types
-                .get(0)
+        if mime_types.len() == 1
+            && let Some(mime) = mime_types
+                .first()
                 .and_then(|(mime, _)| mime.parse::<Mime>().ok())
-            {
-                if let Some(mime_app_cache) = mime_app_cache_opt {
-                    let mime_apps = mime_app_cache.get(&mime);
-                    if !mime_apps.is_empty() {
-                        let mime_closure = mime.clone();
-                        settings.push(
-                            widget::settings::item::builder(fl!("open-with")).control(
-                                Element::from(
-                                    widget::dropdown(
-                                        mime_apps,
-                                        mime_apps.iter().position(|x| x.is_default),
-                                        move |index| (index, mime_closure.clone()),
-                                    )
-                                    .icons(Cow::Borrowed(mime_app_cache.icons(&mime))),
-                                )
-                                .map(|(index, mime)| {
-                                    let mime_app = &mime_apps[index];
-                                    Message::SetOpenWith(mime, mime_app.id.clone())
-                                }),
-                            ),
-                        );
-                    }
-                }
+            && let Some(mime_app_cache) = mime_app_cache_opt
+        {
+            let mime_apps = mime_app_cache.get_apps_for_mime(&mime, false);
+            if !mime_apps.is_empty() {
+                let mime_closure = mime.clone();
+                let (names, icons) = mime_apps
+                    .iter()
+                    .map(|(app, _)| (Cow::Owned(app.name.clone()), app.icon()))
+                    .collect::<(Vec<_>, Vec<_>)>();
+                settings.push(
+                    widget::settings::item::builder(fl!("open-with")).control(
+                        Element::from(
+                            widget::dropdown(
+                                names,
+                                mime_apps.iter().position(|(x, _)| x.is_default(&mime)),
+                                move |index| (index, mime_closure.clone()),
+                            )
+                            .icons(Cow::Owned(icons)),
+                        )
+                        .map(move |(index, mime)| {
+                            let mime_app = &mime_apps[index].0;
+                            Message::SetOpenWith(mime, mime_app.id.clone())
+                        }),
+                    ),
+                );
             }
         }
 
@@ -6575,13 +4630,81 @@ impl Tab {
                 Rectangle::new(point, size)
             };
 
+            // Count the children of visible directories in the background. Doing it while
+            // scanning costs one directory listing per entry, which stalls remote filesystems.
+            #[cfg(feature = "gvfs")]
+            for item in items {
+                let ItemMetadata::GvfsPath {
+                    children_opt: None,
+                    is_dir: true,
+                    ..
+                } = &item.metadata
+                else {
+                    continue;
+                };
+
+                // Skip items that are not visible, or have no determined rect
+                match item.state.rect_opt.get() {
+                    Some(rect) if rect.intersects(&visible_rect) => {}
+                    _ => continue,
+                }
+
+                let Some(path) = item.path_opt().cloned() else {
+                    continue;
+                };
+
+                struct ChildrenWrapper(PathBuf);
+                impl Hash for ChildrenWrapper {
+                    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                        self.0.hash(state);
+                    }
+                }
+
+                subscriptions.push(Subscription::run_with(
+                    ChildrenWrapper(path),
+                    |ChildrenWrapper(path)| {
+                        let path = path.clone();
+                        stream::channel(
+                            1,
+                            move |mut output: futures::channel::mpsc::Sender<_>| async move {
+                                let message = {
+                                    let path = path.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let children = match fs::read_dir(&path) {
+                                            Ok(entries) => entries.count(),
+                                            Err(err) => {
+                                                log::warn!(
+                                                    "failed to read directory {}: {}",
+                                                    path.display(),
+                                                    err
+                                                );
+                                                0
+                                            }
+                                        };
+                                        Message::DirectoryChildren(path, children)
+                                    })
+                                    .await
+                                    .unwrap()
+                                };
+
+                                if let Err(err) = output.send(message).await {
+                                    log::warn!("failed to send directory children: {err}");
+                                }
+
+                                std::future::pending().await
+                            },
+                        )
+                    },
+                ));
+            }
+
             for item in items {
                 if item.thumbnail_opt.is_some() {
                     // Skip items that already have a mime type and thumbnail
                     continue;
                 }
 
-                match item.rect_opt.get() {
+                match item.state.rect_opt.get() {
                     Some(rect) => {
                         if !rect.intersects(&visible_rect) {
                             // Skip items that are not visible
@@ -6601,6 +4724,10 @@ impl Tab {
                 let metadata = item.metadata.clone();
                 let can_thumbnail = match metadata {
                     ItemMetadata::Path { .. } => true,
+                    ItemMetadata::Trash {
+                        size: TrashItemSize::Bytes(_),
+                        ..
+                    } => true,
                     #[cfg(feature = "gvfs")]
                     ItemMetadata::GvfsPath { .. } => true,
                     _ => false,
@@ -6670,7 +4797,7 @@ impl Tab {
                                         let path = path.clone();
 
                                         // Acquire semaphore permit
-                                        _ = THUMB_SEMAPHORE.acquire().await;
+                                        let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
 
                                         tokio::task::spawn_blocking(move || {
                                             let start = Instant::now();
@@ -6721,7 +4848,7 @@ impl Tab {
                 // Load directory size for selected items
 
                 let mut selected_items: Vec<&Item> =
-                    items.iter().filter(|item| item.selected).collect();
+                    items.iter().filter(|item| item.state.selected).collect();
 
                 if selected_items.is_empty()
                     && let Some(p) = self.parent_item_opt.as_ref()
@@ -6974,6 +5101,23 @@ impl Tab {
     const fn format_time(&self, time: SystemTime) -> FormatTime<'_> {
         format_time(time, &self.date_time_formatter, &self.time_formatter)
     }
+
+    fn on_drag(&self, rect_opt: Option<Rectangle>) -> Option<Message> {
+        let rect = rect_opt?;
+        // We only want to publish a drag message if the overlapped items of the drag rect change,
+        // otherwise a view rebuild is triggered on every drag event.
+        let changed = self.items_opt.as_ref().is_some_and(|items| {
+            items.iter().any(|item| {
+                let overlaps = item
+                    .state
+                    .rect_opt
+                    .get()
+                    .is_some_and(|r| r.intersects(&rect));
+                overlaps != item.state.overlaps_drag_rect
+            })
+        });
+        changed.then_some(Message::Drag(Some(rect)))
+    }
 }
 
 pub fn respond_to_scroll_direction(delta: ScrollDelta, modifiers: &Modifiers) -> Option<Message> {
@@ -6997,7 +5141,7 @@ pub fn respond_to_scroll_direction(delta: ScrollDelta, modifiers: &Modifiers) ->
     None
 }
 
-fn text_editor_class(
+pub fn text_editor_class(
     theme: &cosmic::Theme,
     status: cosmic::widget::text_editor::Status,
 ) -> cosmic::iced::widget::text_editor::Style {
@@ -7046,21 +5190,24 @@ fn text_editor_class(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io, path::PathBuf};
+    use std::path::PathBuf;
+    use std::{fs, io};
 
-    use cosmic::{iced::mouse::ScrollDelta, iced::runtime::keyboard::Modifiers, widget};
+    use cosmic::iced::mouse::ScrollDelta;
+    use cosmic::iced::runtime::keyboard::Modifiers;
+    use cosmic::widget;
     use log::{debug, trace};
+    use mime_guess::mime;
     use tempfile::TempDir;
     use test_log::test;
 
-    use super::{Location, Message, Tab, respond_to_scroll_direction, scan_path};
-    use crate::{
-        app::test_utils::{
-            NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
-            eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
-        },
-        config::{IconSizes, TabConfig, ThumbCfg},
+    use super::{ItemMetadata, ItemThumbnail, Location, Message, Tab, respond_to_scroll_direction};
+    use crate::app::test_utils::{
+        NAME_LEN, NUM_DIRS, NUM_FILES, NUM_HIDDEN, NUM_NESTED, assert_eq_tab_path, empty_fs,
+        eq_path_item, filter_dirs, read_dir_sorted, simple_fs, tab_click_new,
     };
+    use crate::config::{IconSizes, TabConfig, ThumbCfg};
+    use crate::scan::scan_path;
 
     // Boilerplate for tab tests. Checks if simulated clicks selected items.
     fn tab_selects_item(
@@ -7084,7 +5231,7 @@ mod tests {
         for (i, (&expected, actual)) in expected_selected.iter().zip(items).enumerate() {
             assert_eq!(
                 expected,
-                actual.selected,
+                actual.state.selected,
                 "expected index {i} to be {}",
                 if expected {
                     "selected but it was deselected"
@@ -7415,7 +5562,7 @@ mod tests {
             .map(|base| path.join(std::iter::repeat_n(base, 255).collect::<String>()))
             .collect();
 
-        for (file, base) in paths.iter().zip(base_nums.into_iter()) {
+        for (file, base) in paths.iter().zip(base_nums) {
             trace!("Creating long file name for {base}");
             fs::File::create(file)?;
         }
@@ -7472,5 +5619,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn item_thumbnail_text_preview_small_utf8_returns_text() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("preview.txt");
+        fs::write(&path, "Hello, world!")?;
+        let metadata = fs::metadata(&path)?;
+        let item_metadata = ItemMetadata::Path {
+            metadata,
+            children_opt: None,
+        };
+        let thumb = ItemThumbnail::new(
+            &path,
+            item_metadata,
+            mime::TEXT_PLAIN,
+            128,
+            100 * 1024 * 1024,
+            1,
+            8,
+        );
+        assert!(
+            matches!(thumb, ItemThumbnail::Text(_)),
+            "small text file should produce Text thumbnail"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn item_thumbnail_text_preview_empty_file_returns_not_image() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("empty.txt");
+        fs::File::create(&path)?;
+        let metadata = fs::metadata(&path)?;
+        let item_metadata = ItemMetadata::Path {
+            metadata,
+            children_opt: None,
+        };
+        let thumb = ItemThumbnail::new(
+            &path,
+            item_metadata,
+            mime::TEXT_PLAIN,
+            128,
+            100 * 1024 * 1024,
+            1,
+            8,
+        );
+        assert!(
+            matches!(thumb, ItemThumbnail::NotImage),
+            "empty text file should produce NotImage (no read)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn item_thumbnail_text_preview_invalid_utf8_uses_valid_prefix() -> io::Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("invalid_utf8.txt");
+        // Valid UTF-8 "ab" then invalid byte sequence then "c"
+        fs::write(&path, b"ab\xff\xfe\xfdc")?;
+        let metadata = fs::metadata(&path)?;
+        let item_metadata = ItemMetadata::Path {
+            metadata,
+            children_opt: None,
+        };
+        let thumb = ItemThumbnail::new(
+            &path,
+            item_metadata,
+            mime::TEXT_PLAIN,
+            128,
+            100 * 1024 * 1024,
+            1,
+            8,
+        );
+        match &thumb {
+            ItemThumbnail::Text(content) => {
+                // Text editor content may add a trailing newline
+                assert_eq!(content.text().trim_end(), "ab");
+            }
+            _ => panic!(
+                "expected Text thumbnail with valid prefix only, got {:?}",
+                thumb
+            ),
+        }
+        Ok(())
     }
 }

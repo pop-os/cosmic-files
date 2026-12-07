@@ -5,7 +5,7 @@ filesystem = Файлова система
 home = Домівка
 trash = Смітник
 recents = Нещодавні
-undo = Відмінити
+undo = Скасувати
 # List view
 name = Назва
 modified = Змінено
@@ -70,7 +70,7 @@ skip = Пропустити
 ## Operations
 
 edit-history = Історія дій
-history = Історія
+history = Історія...
 no-history = Історія порожня.
 pending = Очікується
 failed = Не виконано
@@ -82,10 +82,11 @@ copying =
     Копіювання { $items } { $items ->
         [one] елемента
        *[other] елементів
-    } з «{ $from }» в «{ $to }» ({ $progress })...
+    } з «{ $from }» до «{ $to }» ({ $progress })...
 copied =
     Скопійовано { $items } { $items ->
         [one] елемент
+        [few] елементи
        *[other] елеменів
     } з «{ $from }» в «{ $to }»
 emptying-trash = Спорожнення { trash } ({ $progress })...
@@ -94,11 +95,12 @@ moving =
     Переміщення { $items } { $items ->
         [one] елемента
        *[other] елементів
-    } з «{ $from }» в «{ $to }» ({ $progress })...
+    } з «{ $from }» до «{ $to }» ({ $progress })...
 moved =
     Переміщено { $items } { $items ->
         [one] елемент
-       *[other] елементи
+        [few] елементи
+       *[other] елементів
     } з «{ $from }» в «{ $to }»
 renaming = Перейменування «{ $from }» на «{ $to }»
 renamed = Перейменовано «{ $from }» на «{ $to }»
@@ -110,7 +112,8 @@ restoring =
 restored =
     Відновлено { $items } { $items ->
         [one] елемент
-       *[other] елементи
+        [few] елементи
+       *[other] елементів
     } з { trash }
 unknown-folder = невідома тека
 
@@ -130,7 +133,7 @@ settings = Налаштування
 
 appearance = Вигляд
 theme = Тема
-match-desktop = Системна
+match-desktop = Підігнати під стільницю
 dark = Темна
 light = Світла
 # Context menu
@@ -155,7 +158,7 @@ new-tab = Нова вкладка
 new-window = Нове вікно
 rename = Перейменувати...
 close-tab = Закрити вкладку
-quit = Вийти
+quit = Завершити
 
 ## Edit
 
@@ -179,7 +182,7 @@ menu-settings = Налаштування...
 menu-about = Про Файли COSMIC...
 repository = Сховище
 support = Підтримка
-details = Деталі
+details = Подробиці
 dismiss = Закрити повідомлення
 remove = Вилучити
 cancelled = Скасовані
@@ -223,7 +226,7 @@ permanently-delete-question = Остаточно видалити?
 delete = Видалити
 permanently-delete-warning = { $target } буде остаточно видалено. Цю дію не можна скасувати.
 set-executable-and-launch = Зробити виконуваним і запустити
-set-executable-and-launch-description = Бажаєте зробити "{ $name }" виконуваним і запустити його?
+set-executable-and-launch-description = Бажаєте зробити «{ $name }» виконуваним і запустити його?
 set-and-launch = Зробити і запустити
 open-with = Відкрити за допомогою
 owner = Власник
@@ -245,7 +248,7 @@ favorite-path-error-description =
     Вилучити з бічної панелі?
 keep = Залишити
 add-network-drive = Додати мережевий диск
-connect = З'єднати
+connect = З’єднати
 connect-anonymously = З'єднатись анонімно
 connecting = З'єднання…
 domain = Домен
@@ -274,12 +277,13 @@ compressing =
     Стиснення { $items } { $items ->
         [one] елемента
        *[other] елементів
-    } з "{ $from }" до "{ $to }" ({ $progress })...
+    } з «{ $from }» до «{ $to }» ({ $progress })...
 compressed =
     Стиснуто { $items } { $items ->
         [one] елемент
-       *[other] елементи
-    } з "{ $from }" до "{ $to }"
+        [few] елементи
+       *[other] елементів
+    } з «{ $from }» до «{ $to }»
 deleting =
     Видалення { $items } { $items ->
         [one] елемента
@@ -288,24 +292,26 @@ deleting =
 deleted =
     Видалено { $items } { $items ->
         [one] елемент
+        [few] елементи
        *[other] елементи
     } з { trash }
 extracting =
     Видобування { $items } { $items ->
         [one] елемента
        *[other] елементів
-    } з «{ $from }» в «{ $to }» ({ $progress })...
+    } з «{ $from }» до «{ $to }» ({ $progress })...
 extracted =
     Видобуто { $items } { $items ->
         [one] елемент
-       *[other] елементи
+        [few] елементи
+       *[other] елементів
     } з «{ $from }» в «{ $to }»
 setting-executable-and-launching = Надання «{ $name }» прав на виконання та запуск
 set-executable-and-launched = «{ $name }» надано права на виконання і відкрито
 selected-items = Вибрані { $items } елементи
 setting-permissions = Надання прав { $mode } для «{ $name }»
 set-permissions = Надано права { $mode } для «{ $name }»
-show-details = Показати подробиці
+show-details = Показати подробиці...
 type = Тип: { $mime }
 items = Елементів: { $items }
 item-size = Розмір: { $size }
@@ -343,7 +349,8 @@ permanently-deleting =
 permanently-deleted =
     Остаточно вилучено { $items } { $items ->
         [one] елемент
-       *[other] елементи
+        [few] елементи
+       *[other] елементів
     }
 removing-from-recents =
     Вилучення { $items } { $items ->
@@ -353,13 +360,14 @@ removing-from-recents =
 removed-from-recents =
     Вилучено { $items } { $items ->
         [one] елемент
-       *[other] елементи
+        [few] елементи
+       *[other] елементів
     } з { recents }
 empty-trash-title = Спорожити смітник?
-type-to-search-select = Вибирає перший відповідний файл або папку
-pasted-image = Вставлене Зображення
-pasted-text = Вставлений Текст
-pasted-video = Вставлене Видиво
+type-to-search-select = Вибирає перший відповідний файл або теку
+pasted-image = Вставлене зображення
+pasted-text = Вставлений текст
+pasted-video = Вставлене видиво
 copy-to-button-label = Копіювати
 move-to-button-label = Перемістити
 copy-to = Копіювати до…
@@ -371,3 +379,19 @@ keywords = Тека;Папка;Провідник;Менеджер;Катало�
 show-recents = Тека «Нещодавні» на бічній панелі
 copy-path = Копіювати шлях
 clear-recents-history = Очистити нещодавні
+context-action-confirm-title = Запустити «{ $name }»?
+run = Виконати
+context-action-confirm-warning =
+    Запуститься для { $items } { $items ->
+        [one] елемента
+       *[other] елементів
+    }.
+context-action = Контекстна дія
+rename-confirm = Перейменувати
+mixed = Змішано
+checksum = контрольна сума { $kind }
+calculate = Вирахувати
+error = Помилка
+sidebar-label = Назва бічної панелі
+search-application = Пошук за назвою застосунку
+change-sidebar-label = Змінити назву бічної панелі

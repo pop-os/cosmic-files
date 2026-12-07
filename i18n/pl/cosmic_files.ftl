@@ -1,5 +1,5 @@
 cosmic-files = Pliki COSMIC
-comment = Menedżer plików pulpitu COSMIC
+comment = Menedżer plików dla środowiska COSMIC
 keywords = Katalogi;Pliki;Menedżer;
 empty-folder = Pusty katalog
 empty-folder-hidden = Pusty katalog (z ukrytymi plikami)
@@ -27,7 +27,7 @@ modified = Zmodyfikowano
 trashed-on = Wyrzucono do kosza
 size = Rozmiar
 # Progress footer
-details = Detale
+details = Szczegóły
 dismiss = Odrzuć wiadomość
 operations-running =
     { $running } bieżące { $running ->
@@ -210,7 +210,7 @@ username = Nazwa użytkownika
 
 cancelled = Anulowano
 edit-history = Historia edycji
-history = Historia
+history = Historia…
 no-history = Brak pozycji w historii.
 pending = Oczekujące
 progress = { $percent }%
@@ -328,7 +328,7 @@ default-app = { $name } (domyślnie)
 
 ## Show details
 
-show-details = Pokaż szczegóły
+show-details = Pokaż szczegóły…
 type = Typ: { $mime }
 items = Elementy: { $items }
 item-size = Rozmiar: { $size }
@@ -390,7 +390,7 @@ new-window = Nowe okno
 reload-folder = Odśwież katalog
 rename = Zmień nazwę…
 close-tab = Zamknij kartę
-quit = Zamknij
+quit = Zakończ
 
 ## Edit
 
@@ -438,3 +438,18 @@ show-recents = Ostatnie katalogi w panelu bocznym
 clear-recents-history = Wyczyść bierzącą historię
 copy-path = Skopiuj ścieżkę
 mixed = Mieszane
+context-action = Akcja sytuacyjna
+context-action-confirm-title = Uruchomić "{ $name }"?
+context-action-confirm-warning =
+    Zostanie uruchomionych { $items } { $items ->
+        [one] element
+       *[other] elementów
+    }.
+run = Uruchom
+rename-confirm = Zmień nazwę
+checksum = { $kind } suma kontrolna
+calculate = Oblicz
+error = Błąd
+sidebar-label = Etykieta panelu bocznego
+search-application = Wyszukaj po nazwie aplikacji
+change-sidebar-label = Zmień etykietę panelu bocznego

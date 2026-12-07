@@ -205,7 +205,7 @@ username = Ainm úsáideora
 
 cancelled = Cealaithe
 edit-history = Cuir stair in eagar
-history = Stair
+history = Stair...
 no-history = Gan aon mhíreanna sa stair.
 pending = Ar feitheamh
 progress = { $percent }%
@@ -291,7 +291,7 @@ default-app = { $name } (réamhshocraithe)
 
 ## Show details
 
-show-details = Taispeáin sonraí
+show-details = Taispeáin sonraí...
 type = Cineál: { $mime }
 items = Míreanna: { $items }
 item-size = Méid: { $size }
@@ -309,7 +309,7 @@ single-click = Cliceáil amháin le hoscailt
 
 appearance = Cuma
 theme = Téama
-match-desktop = Meaitseáil deasc
+match-desktop = Meaitseáil leis an deasc
 dark = Dorcha
 light = Solas
 
@@ -354,7 +354,7 @@ quit = Scoir
 
 ## Edit
 
-edit = Eagar
+edit = Cuir in eagar
 cut = Gearr
 copy = Cóipeáil
 paste = Greamaigh
@@ -434,3 +434,18 @@ show-recents = Fillteán le déanaí sa bharra taoibh
 clear-recents-history = Glan stair na n-earraí le déanaí
 copy-path = Cóipeáil an chosán
 mixed = Measctha
+context-action = Gníomh comhthéacsúil
+context-action-confirm-title = Rith "{ $name }"?
+context-action-confirm-warning =
+    Rithfidh sé seo ar { $items } { $items ->
+        [one] mhír
+       *[other] míreanna
+    }.
+run = Rith
+rename-confirm = Athainmnigh
+checksum = { $kind } suim sheiceála
+calculate = Ríomh
+error = Earráid
+sidebar-label = Lipéad an bharra taoibh
+search-application = Cuardaigh de réir ainm an fheidhmchláir
+change-sidebar-label = Athraigh lipéad an bharra taoibh

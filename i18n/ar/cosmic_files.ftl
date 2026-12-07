@@ -84,7 +84,7 @@ settings = الإعدادات
 ### Appearance
 
 appearance = المظهر
-theme = النسق
+theme = السمة
 match-desktop = طابق سطح المكتب
 dark = داكن
 light = فاتح
@@ -110,7 +110,7 @@ new-tab = لسان جديد
 new-window = نافذة جديدة
 rename = غيِّر الاسم...
 close-tab = أغلق اللسان
-quit = أنهِ
+quit = إنهِ
 
 ## Edit
 
@@ -147,7 +147,7 @@ icon-size-and-spacing = حجم الأيقونة والتباعد
 icon-size = حجم الأيقونة
 grid-spacing = تباعد شبكي
 trashed-on = مهمل
-details = التفاصيل
+details = تفاصيل
 pause = ألبث
 resume = استئناف
 create-archive = أنشئ أرشيف
@@ -372,3 +372,18 @@ show-recents = مجلد الحديثة في الشريط الجانبي
 clear-recents-history = امحُ التأريخ الحديث
 copy-path = انسخ المسار
 mixed = مختلط
+context-action = إجراء السياق
+context-action-confirm-title = شغِّل "{ $name }"؟
+context-action-confirm-warning =
+    سيُشغِّل هذا على { $items } { $items ->
+        [one] عنصر
+        [two] عنصرين
+        [few] عناصر
+        [many] عنصرًا
+       *[other] عنصر
+    }.
+run = شغِّل
+checksum = تدقيق المجموع { $kind }
+calculate = احسب
+error = خطأ
+rename-confirm = أعد التسمية

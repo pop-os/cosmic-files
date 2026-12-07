@@ -116,6 +116,10 @@ permanently-delete-warning = {$target} will be permanently deleted. This action 
 ## Rename Dialog
 rename-file = Rename file
 rename-folder = Rename folder
+rename-confirm = Rename
+
+## Change Sidebar Label Dialog
+sidebar-label = Sidebar label
 
 ## Replace Dialog
 replace = Replace
@@ -200,7 +204,7 @@ username = Username
 ## Operations
 cancelled = Cancelled
 edit-history = Edit history
-history = History
+history = History...
 no-history = No items in history.
 pending = Pending
 progress = {$percent}%
@@ -292,9 +296,10 @@ unknown-folder = unknown folder
 ## Open with
 menu-open-with = Open with...
 default-app = {$name} (default)
+search-application = Search by app name
 
 ## Show details
-show-details = Show details
+show-details = Show details...
 type = Type: {$mime}
 items = Items: {$items}
 item-size = Size: {$size}
@@ -302,6 +307,9 @@ item-created = Created: {$created}
 item-modified = Modified: {$modified}
 item-accessed = Accessed: {$accessed}
 calculating = Calculating...
+checksum = {$kind} checksum
+calculate = Calculate
+error = Error
 
 ## Settings
 settings = Settings
@@ -336,6 +344,7 @@ move-to = Move to...
 move-to-trash = Move to trash
 restore-from-trash = Restore from trash
 remove-from-sidebar = Remove from sidebar
+change-sidebar-label = Change sidebar label
 sort-by-name = Sort by name
 sort-by-modified = Sort by modified
 sort-by-size = Sort by size

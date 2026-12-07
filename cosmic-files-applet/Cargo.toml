@@ -1,11 +1,11 @@
 [package]
 name = "cosmic-files-applet"
-version = "1.0.11"
+version = "1.12.0"
 edition = "2024"
 
 [dependencies]
-log = "0.4"
-zbus = "4" # Blocking connection in zbus 5 hangs
+log.workspace = true
+zbus = { version = "6", features = ["tokio-multithread"] }
 
 [dependencies.cosmic-files]
 path = ".."

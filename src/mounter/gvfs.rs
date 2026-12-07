@@ -1,20 +1,32 @@
-use cosmic::{
-    Task,
-    iced::{Subscription, futures::SinkExt, stream},
-    widget,
-};
-use gio::{glib, prelude::*};
-use std::{any::TypeId, cell::Cell, future::pending, hash::Hash, path::PathBuf, sync::Arc};
+use cosmic::iced::futures::SinkExt;
+use cosmic::iced::{Subscription, stream};
+use cosmic::{Task, widget};
+use gio::glib;
+use gio::prelude::*;
+use std::any::TypeId;
+use std::future::pending;
+use std::hash::Hash;
+use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use super::{Mounter, MounterAuth, MounterItem, MounterItems, MounterMessage};
-use crate::{
-    config::IconSizes,
-    err_str,
-    tab::{self, DirSize, ItemMetadata, ItemThumbnail, Location},
-};
+use crate::config::IconSizes;
+use crate::err_str;
+use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail};
+use crate::location::Location;
+use crate::scan::parse_hidden_file;
 
 const TARGET_URI_ATTRIBUTE: &str = "standard::target-uri";
+
+// Attributes requested when listing a network directory.
+const SCAN_ATTRIBUTES: &str = "standard::name,\
+standard::display-name,\
+standard::type,\
+standard::size,\
+standard::icon,\
+standard::is-hidden,\
+time::modified";
 
 fn resolve_uri(uri: &str) -> (String, gio::File) {
     let file = gio::File::for_uri(uri);
@@ -62,7 +74,7 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                 .map(|info| info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE))
                 .unwrap_or(true); // Default to remote if query fails
 
-            MounterItem::Gvfs(Item {
+            MounterItem::Gvfs(GvfsItem {
                 uri: mount.root().uri().into(),
                 kind: ItemKind::Mount,
                 index: i,
@@ -84,7 +96,7 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
                 let uri = VolumeExt::activation_root(&volume)
                     .map(|f| f.uri().into())
                     .unwrap_or_default();
-                MounterItem::Gvfs(Item {
+                MounterItem::Gvfs(GvfsItem {
                     // TODO can we get URI for volumes with no mount?
                     uri,
                     kind: ItemKind::Volume,
@@ -101,7 +113,7 @@ fn items(monitor: &gio::VolumeMonitor, sizes: IconSizes) -> MounterItems {
     items
 }
 
-fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
+fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
     let force_dir = uri.starts_with("network:///");
     let (_, file) = resolve_uri(uri);
 
@@ -109,7 +121,7 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
     let hidden_files: Box<[String]> = if let Some(path) = file.path() {
         let hidden_file_path = path.join(".hidden");
         if hidden_file_path.is_file() {
-            tab::parse_hidden_file(&hidden_file_path)
+            parse_hidden_file(&hidden_file_path)
         } else {
             Box::from([])
         }
@@ -117,9 +129,27 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
         Box::from([])
     };
 
+    // `filesystem::remote` belongs to the filesystem namespace, which `enumerate_children`
+    // never fills in, so it has to be queried once for the directory being listed.
+    let remote = file
+        .query_filesystem_info(
+            gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE,
+            gio::Cancellable::NONE,
+        )
+        .map(|info| info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE))
+        .unwrap_or_else(|err| {
+            log::warn!("failed to get GIO filesystem info for {uri}: {err}");
+            // Assume remote, so per-entry work is skipped rather than retried
+            true
+        });
+
     let mut items = Vec::new();
     for info_res in file
-        .enumerate_children("*", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+        .enumerate_children(
+            SCAN_ATTRIBUTES,
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
         .map_err(err_str)?
     {
         let info = info_res.map_err(err_str)?;
@@ -131,13 +161,17 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
         //TODO: what is the best way to resolve shortcuts?
         let location = Location::Network(uri, display_name.clone(), file.child(&name).path());
 
-        let metadata = if !force_dir && !info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE) {
+        let metadata = if force_dir {
+            ItemMetadata::SimpleDir { entries: 0 }
+        } else {
             let mtime = info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
             let is_dir = matches!(info.file_type(), gio::FileType::Directory);
             let size_opt = (!is_dir).then_some(info.size() as u64);
             let mut children_opt = None;
 
-            if is_dir {
+            // Counting children costs a directory listing per entry, which is far too
+            // expensive on a remote filesystem
+            if is_dir && !remote {
                 if let Some(path) = file.child(&name).path() {
                     //TODO: calculate children in the background (and make it cancellable?)
                     match std::fs::read_dir(&path) {
@@ -157,9 +191,8 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
                 mtime,
                 size_opt,
                 children_opt,
+                is_dir,
             }
-        } else {
-            ItemMetadata::SimpleDir { entries: 0 }
         };
 
         let (mime, icon_handle_grid, icon_handle_list, icon_handle_list_condensed) = {
@@ -192,7 +225,7 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
             || info.boolean(gio::FILE_ATTRIBUTE_STANDARD_IS_HIDDEN)
             || hidden_files.contains(&name);
 
-        items.push(tab::Item {
+        items.push(Item {
             name,
             is_mount_point: false,
             display_name,
@@ -205,15 +238,9 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<tab::Item>, String> {
             icon_handle_list,
             icon_handle_list_condensed,
             thumbnail_opt: Some(ItemThumbnail::NotImage),
-            button_id: widget::Id::unique(),
-            pos_opt: Cell::new(None),
-            rect_opt: Cell::new(None),
-            selected: false,
-            highlighted: false,
-            overlaps_drag_rect: false,
             //TODO: scan directory size on gvfs mounts?
             dir_size: DirSize::NotDirectory,
-            cut: false,
+            state: ItemState::default(),
         });
     }
     Ok(items)
@@ -288,11 +315,7 @@ enum Cmd {
         tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ),
     NetworkDrive(String, tokio::sync::oneshot::Sender<anyhow::Result<()>>),
-    NetworkScan(
-        String,
-        IconSizes,
-        mpsc::Sender<Result<Vec<tab::Item>, String>>,
-    ),
+    NetworkScan(String, IconSizes, mpsc::Sender<Result<Vec<Item>, String>>),
     DirInfo(
         String,
         mpsc::Sender<Result<(String, String, Option<PathBuf>), glib::Error>>,
@@ -306,6 +329,7 @@ enum Event {
     MountResult(MounterItem, Result<bool, String>),
     NetworkAuth(String, MounterAuth, mpsc::Sender<MounterAuth>),
     NetworkResult(String, Result<bool, String>),
+    TrashChanged,
 }
 
 #[derive(Clone, Debug)]
@@ -316,7 +340,7 @@ enum ItemKind {
 
 //TODO: better method of matching items
 #[derive(Clone, Debug)]
-pub struct Item {
+pub struct GvfsItem {
     uri: String,
     kind: ItemKind,
     index: usize,
@@ -328,7 +352,7 @@ pub struct Item {
     path_opt: Option<PathBuf>,
 }
 
-impl Item {
+impl GvfsItem {
     pub fn name(&self) -> String {
         self.name.clone()
     }
@@ -430,6 +454,24 @@ impl Gvfs {
                         }
                     });
                 }
+
+                // For ease of use, trash is monitored here as well
+                let _tm = match crate::trash::trash_file().monitor(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+                    Ok(tm) => {
+                        let event_tx = event_tx.clone();
+                        tm.connect_changed(move |_tm, _file, _other_file, _event_type| {
+                            log::info!("trash changed");
+                            if let Some(event_tx) = event_tx.upgrade() {
+                                event_tx.send(Event::TrashChanged);
+                            }
+                        });
+                        Some(tm)
+                    },
+                    Err(err) => {
+                        log::error!("failed to monitor trash with gio: {}", err);
+                        None
+                    }
+                };
 
                 while let Some(command) = command_rx.recv().await {
                     match command {
@@ -656,7 +698,7 @@ impl Mounter for Gvfs {
         )
     }
 
-    fn network_drive(&self, uri: String) -> Task<()> {
+    fn network_drive(&self, uri: String) -> Task<bool> {
         let command_tx = self.command_tx.clone();
         Task::perform(
             async move {
@@ -665,15 +707,21 @@ impl Mounter for Gvfs {
                 command_tx.send(Cmd::NetworkDrive(uri, res_tx)).unwrap();
                 res_rx.await
             },
-            |x| {
-                if let Err(err) = x {
+            |result| match result {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
                     log::error!("{err:?}");
+                    false
+                }
+                Err(err) => {
+                    log::error!("{err:?}");
+                    false
                 }
             },
         )
     }
 
-    fn network_scan(&self, uri: &str, sizes: IconSizes) -> Option<Result<Vec<tab::Item>, String>> {
+    fn network_scan(&self, uri: &str, sizes: IconSizes) -> Option<Result<Vec<Item>, String>> {
         let (items_tx, mut items_rx) = mpsc::channel(1);
         self.command_tx
             .send(Cmd::NetworkScan(uri.to_string(), sizes, items_tx))
@@ -743,6 +791,9 @@ impl Mounter for Gvfs {
                                     .send(MounterMessage::NetworkResult(uri, res))
                                     .await
                                     .unwrap(),
+                                Event::TrashChanged => {
+                                    output.send(MounterMessage::TrashChanged).await.unwrap()
+                                }
                             }
                         }
                         pending().await

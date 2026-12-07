@@ -145,7 +145,7 @@ try-again = Coba lagi
 username = Nama pengguna
 cancelled = Dibatalkan
 edit-history = Sunting riwayat
-history = Riwayat
+history = Riwayat...
 no-history = Tidak ada item dalam riwayat.
 pending = Menunggu
 progress = { $percent }%
@@ -200,7 +200,7 @@ set-permissions = Atur izin untuk "{ $name }" ke { $mode }
 menu-open-with = Buka dengan...
 unknown-folder = map yang tidak diketahui
 default-app = { $name } (bawaan)
-show-details = Tampilkan rincian
+show-details = Tampilkan rincian...
 type = Jenis: { $mime }
 items = Item: { $items }
 item-size = Ukuran: { $size }
@@ -249,7 +249,7 @@ settings = Pengaturan
 single-click = Klik sekali untuk membuka
 appearance = Tampilan
 theme = Tema
-match-desktop = Cocokkan desktop
+match-desktop = Sesuaikan desktop
 dark = Gelap
 light = Terang
 type-to-search = Ketik untuk mencari
@@ -319,3 +319,18 @@ show-recents = Map terbaru di bilah sisi
 clear-recents-history = Bersihkan riwayat Terbaru
 copy-path = Salin jalur
 mixed = Bercampur
+context-action = Tindakan konteks
+context-action-confirm-title = Jalankan "{ $name }"?
+run = Jalankan
+context-action-confirm-warning =
+    Ini akan dijalankan pada { $items } { $items ->
+        [one] item
+       *[other] item
+    }.
+rename-confirm = Ganti nama
+checksum = { $kind } checksum
+calculate = Hitung
+error = Galat
+sidebar-label = Label bilah sisi
+search-application = Cari berdasarkan nama aplikasi
+change-sidebar-label = Ubah label bilah sisi

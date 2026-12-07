@@ -109,6 +109,10 @@ permanently-delete-warning = Deseja realmente excluir permanentemente { $target 
 rename-file = Renomear arquivo
 rename-folder = Renomear pasta
 
+## Change Sidebar Label Dialog
+
+sidebar-label = Legenda da barra lateral
+
 ## Replace Dialog
 
 replace = Substituir
@@ -217,7 +221,7 @@ username = Usuário
 
 cancelled = Cancelado
 edit-history = Editar histórico
-history = Histórico
+history = Histórico...
 no-history = Nenhum item no histórico.
 pending = Pendente
 progress = { $percent }%
@@ -326,7 +330,7 @@ default-app = { $name } (padrão)
 
 ## Show details
 
-show-details = Mostrar detalhes
+show-details = Mostrar detalhes...
 type = Tipo: { $mime }
 items = Itens: { $items }
 item-size = Tamanho: { $size }
@@ -350,7 +354,7 @@ light = Estilo claro
 
 ### Type to Search
 
-type-to-search = Digite para pesquisar
+type-to-search = Digitar para pesquisar
 type-to-search-recursive = Pesquisa na pasta atual e em todas as subpastas
 type-to-search-enter-path = Insere o caminho do diretório ou arquivo
 # Context menu
@@ -365,6 +369,7 @@ open-in-terminal = Abrir no terminal
 move-to-trash = Mover para a lixeira
 restore-from-trash = Restaurar da lixeira
 remove-from-sidebar = Remover da barra lateral
+change-sidebar-label = Alterar legenda da barra lateral
 sort-by-name = Ordenar por nome
 sort-by-modified = Ordenar por data de modificação
 sort-by-size = Ordenar por tamanho
@@ -388,7 +393,7 @@ new-window = Nova janela
 reload-folder = Recarregar pasta
 rename = Renomear...
 close-tab = Fechar aba
-quit = Sair
+quit = Encerrar
 
 ## Edit
 
@@ -437,3 +442,16 @@ show-recents = Pasta de recentes na barra lateral
 clear-recents-history = Limpar histórico de recentes
 copy-path = Copiar caminho
 mixed = Misto
+context-action = Ação de contexto
+context-action-confirm-title = Executar "{ $name }"?
+context-action-confirm-warning =
+    Isso será executado em { $items } { $items ->
+        [one] item
+       *[other] itens
+    }.
+run = Executar
+rename-confirm = Renomear
+checksum = Soma de verificação { $kind }
+calculate = Calcular
+error = Erro
+search-application = Pesquisar por nome de aplicativo

@@ -25,7 +25,7 @@ modified = 修改时间
 trashed-on = 删除时间
 size = 大小
 # Progress footer
-details = 详细信息
+details = 详情
 dismiss = 清除消息
 operations-running =
     正在进行 { $running } { $running ->
@@ -167,10 +167,10 @@ read-write-execute = 读取、写入和执行
 
 ## Favorite Path Error Dialog
 
-favorite-path-error = 打开路径时出错
+favorite-path-error = 打开目录时出错
 favorite-path-error-description =
-    无法打开 "{ $path }" 。
-    "{ $path }" 可能不存在或您没有权限打开它。
+    无法打开“{ $path }” 。
+    “{ $path }”可能不存在或您没有权限打开它。
 
     您想要从侧边栏中移除它吗？
 remove = 移除
@@ -214,7 +214,7 @@ username = 用户名
 
 cancelled = 已取消
 edit-history = 编辑历史记录
-history = 历史记录
+history = 历史记录…
 no-history = 历史记录为空。
 pending = 待处理
 progress = { $percent }%
@@ -267,10 +267,10 @@ extracted =
         [one] 项目
        *[other] 项目
     }到“{ $to }”
-setting-executable-and-launching = 设置 "{ $name }" 为可执行文件并启动
-set-executable-and-launched = 已设 "{ $name }" 为可执行文件并且启动
-setting-permissions = 正在设置 "{ $name }" 的权限为 { $mode }
-set-permissions = 设置 "{ $name }" 的权限为 { $mode }
+setting-executable-and-launching = 设置 “{ $name }” 为可执行文件并启动
+set-executable-and-launched = 已设 “{ $name }” 为可执行文件并且启动
+setting-permissions = 正在设置 “{ $name }” 的权限为 { $mode }
+set-permissions = 设置 “{ $name }” 的权限为 { $mode }
 moving =
     正在从“{ $from }”移动 { $items } { $items ->
         [one] 项目
@@ -302,7 +302,7 @@ removed-from-recents =
        *[other] 项目
     }
 renaming = 正在将“{ $from }”重命名为“{ $to }”
-renamed = 已重命名"{ $from }"为"{ $to }"
+renamed = 已重命名 “{ $from }” 为 “{ $to }”
 restoring =
     正在从{ trash }中还原 { $items } { $items ->
         [one] 项目
@@ -322,7 +322,7 @@ default-app = { $name }（默认）
 
 ## Show details
 
-show-details = 显示详情
+show-details = 显示详情…
 type = 文件类型：{ $mime }
 items = 文件数：{ $items }
 item-size = 文件大小：{ $size }
@@ -348,7 +348,7 @@ light = 亮色模式
 
 type-to-search = 输入即可搜索
 type-to-search-recursive = 搜索当前文件夹及其所有子文件夹
-type-to-search-enter-path = 输入文件夹或文件路径
+type-to-search-enter-path = 输入文件夹或文件目录
 # Context menu
 add-to-sidebar = 加入侧边栏
 compress = 压缩…
@@ -437,3 +437,18 @@ clear-recents-history = 清除最近访问历史
 copy-path = 复制文件路径
 show-recents = 侧边栏中的最近访问
 mixed = 混合
+context-action-confirm-title = 运行 “{ $name }” ？
+run = 运行
+context-action-confirm-warning =
+    该行动将会在 { $items } { $items ->
+        [one] 项目
+       *[other] 项目
+    } 上运行。
+context-action = 环境行动
+rename-confirm = 重命名
+calculate = 计算
+error = 错误
+checksum = { $kind } 校验和
+sidebar-label = 侧边栏标签
+search-application = 使用应用名称搜索
+change-sidebar-label = 更改侧边栏标签

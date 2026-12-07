@@ -1,16 +1,14 @@
-use crate::{
-    mime_icon::mime_for_path,
-    operation::{Controller, OpReader, OperationError, OperationErrorType, sync_to_disk},
-};
+use crate::mime_icon::mime_for_path;
+use crate::operation::{Controller, OpReader, OperationError, OperationErrorType, SYNC_BATCH};
 use cosmic::iced::futures;
-use jiff::{Zoned, civil::DateTime, tz::TimeZone};
-use std::{
-    collections::HashSet,
-    fs,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use jiff::Zoned;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use zip::result::ZipError;
 
 pub const SUPPORTED_ARCHIVE_TYPES: &[&str] = &[
@@ -57,13 +55,15 @@ pub fn extract(
                 .map(flate2::read::GzDecoder::new)
                 .map(tar::Archive::new)
                 .and_then(|mut archive| archive.unpack(new_dir))
-                .map_err(|e| OperationError::from_err(e, controller))?;
+                .map_err(|e| OperationError::from_err(e, controller))
+                .map(|_| Default::default())
         }
         "application/x-tar" => OpReader::new(path, controller.clone())
             .map(io::BufReader::new)
             .map(tar::Archive::new)
             .and_then(|mut archive| archive.unpack(new_dir))
-            .map_err(|e| OperationError::from_err(e, controller))?,
+            .map_err(|e| OperationError::from_err(e, controller))
+            .map(|_| Default::default()),
         "application/zip" => fs::File::open(path)
             .map(io::BufReader::new)
             .map(zip::ZipArchive::new)
@@ -77,7 +77,7 @@ pub fn extract(
                     OperationError::from_kind(OperationErrorType::PasswordRequired, controller)
                 }
                 _ => OperationError::from_err(e, controller),
-            })?,
+            }),
         #[cfg(feature = "bzip2")]
         "application/x-bzip"
         | "application/x-bzip-compressed-tar"
@@ -87,7 +87,8 @@ pub fn extract(
             .map(bzip2::read::BzDecoder::new)
             .map(tar::Archive::new)
             .and_then(|mut archive| archive.unpack(new_dir))
-            .map_err(|e| OperationError::from_err(e, controller))?,
+            .map_err(|e| OperationError::from_err(e, controller))
+            .map(|_| Default::default()),
         #[cfg(feature = "lzma-rust2")]
         "application/x-xz" | "application/x-xz-compressed-tar" => {
             OpReader::new(path, controller.clone())
@@ -95,14 +96,14 @@ pub fn extract(
                 .map(|reader| lzma_rust2::XzReader::new(reader, true))
                 .map(tar::Archive::new)
                 .and_then(|mut archive| archive.unpack(new_dir))
-                .map_err(|e| OperationError::from_err(e, controller))?;
+                .map_err(|e| OperationError::from_err(e, controller))
+                .map(|_| Default::default())
         }
         _ => Err(OperationError::from_err(
             format!("unsupported mime type {mime:?}"),
             controller,
-        ))?,
+        )),
     }
-    Ok(())
 }
 
 // From https://docs.rs/zip/latest/zip/read/struct.ZipArchive.html#method.extract, with cancellation and progress added
@@ -112,7 +113,8 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
     password: Option<&str>,
     controller: Controller,
 ) -> zip::result::ZipResult<()> {
-    use std::{ffi::OsString, fs};
+    use std::ffi::OsString;
+    use std::fs;
     use zip::result::ZipError;
 
     fn make_writable_dir_all<T: AsRef<Path>>(
@@ -141,7 +143,7 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
 
     let mut buffer = vec![0; 4 * 1024 * 1024];
     let total_files = archive.len();
-    let mut written_files = Vec::with_capacity(total_files);
+    let mut dirty_fds = Vec::with_capacity(SYNC_BATCH);
     let mut target_dirs = HashSet::new();
     #[cfg(unix)]
     let mut files_by_unix_mode = Vec::with_capacity(total_files);
@@ -168,7 +170,9 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
 
         let outpath = directory.as_ref().join(filepath);
 
-        if let Some(last_modified) = file.last_modified() {
+        if (file.is_dir() || file.is_symlink())
+            && let Some(last_modified) = file.last_modified()
+        {
             files_by_last_modified.push((outpath.clone(), last_modified));
         }
 
@@ -225,7 +229,6 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
                 }
             }
 
-            written_files.push(outpath);
             continue;
         }
 
@@ -254,13 +257,21 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
             }
         }
 
-        // Check for real permissions, which we'll set in a second pass
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
-            files_by_unix_mode.push((outpath.clone(), mode));
+            use std::os::unix::fs::PermissionsExt;
+            outfile.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        if let Some(modified) = file.last_modified().and_then(zip_date_time_to_system_time) {
+            outfile.set_modified(modified)?;
         }
 
-        written_files.push(outpath);
+        dirty_fds.push(outfile);
+        if dirty_fds.len() >= SYNC_BATCH {
+            for fd in dirty_fds.drain(..) {
+                fd.sync_all()?;
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -283,8 +294,12 @@ fn zip_extract<R: io::Read + io::Seek, P: AsRef<Path>>(
         }
     }
 
-    // Flush files to disk
-    futures::executor::block_on(async { sync_to_disk(written_files, target_dirs).await });
+    for fd in dirty_fds {
+        fd.sync_all()?;
+    }
+    for dir in target_dirs {
+        fs::File::open(dir)?.sync_all()?;
+    }
 
     Ok(())
 }
