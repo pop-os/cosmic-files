@@ -21,7 +21,8 @@ use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
 use icu::datetime::{DateTimeFormatter, fieldsets};
 use mime_guess::{Mime, mime};
-use rustc_hash::FxHashMap;
+use notify_debouncer_full::{DebouncedEvent, notify};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -686,13 +687,69 @@ impl Tab {
         self.items_opt.as_mut()
     }
 
+    /// Returns true if the tab needs a rescan
+    pub(crate) fn apply_notify_events(&mut self, events: &[DebouncedEvent]) -> bool {
+        let Some(path) = self.location.path_opt() else {
+            return false;
+        };
+        let mut modified_paths = FxHashSet::default();
+        for event in events {
+            for event_path in &event.paths {
+                if event_path.starts_with(path) {
+                    if let notify::EventKind::Modify(
+                        notify::event::ModifyKind::Metadata(_) | notify::event::ModifyKind::Data(_),
+                    ) = event.kind
+                    {
+                        modified_paths.insert(event_path);
+                    } else {
+                        // Any other events reload the whole tab
+                        return true;
+                    }
+                }
+            }
+        }
+        if modified_paths.is_empty() {
+            return false;
+        }
+
+        // If metadata or data changed, find the matching item and reload it
+        //TODO: this could be further optimized by looking at what exactly changed
+        if let Some(items) = &mut self.items_opt {
+            for item in items.iter_mut() {
+                let Some(item_path) = item.path_opt() else {
+                    continue;
+                };
+                if !modified_paths.contains(item_path) {
+                    continue;
+                }
+                //TODO: reload more, like mime types?
+                match fs::metadata(item_path) {
+                    Ok(new_metadata) => {
+                        if let ItemMetadata::Path { metadata, .. } = &mut item.metadata {
+                            *metadata = new_metadata;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "failed to reload metadata for {}: {}",
+                            item_path.display(),
+                            err
+                        );
+                    }
+                }
+                //TODO item.thumbnail_opt =
+            }
+        }
+        false
+    }
+
     pub fn set_items(&mut self, mut items: Vec<Item>) {
         let highlighted = self
             .items_opt
             .as_ref()
             .and_then(|items| items.iter().enumerate().find(|i| i.1.state.highlighted))
             .map(|(i, _)| i);
-        let selected = self.selected_locations();
+        let selected: FxHashSet<Location> = self.selected_locations().into_iter().collect();
         for item in &mut items {
             item.state.selected = false;
             if let Some(location) = &item.location_opt
@@ -719,14 +776,14 @@ impl Tab {
     }
 
     pub fn refresh_cut(&mut self, locations: &[PathBuf]) {
+        let locations: FxHashSet<&PathBuf> = locations.iter().collect();
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                item.state.cut = false;
-                if let Some(location_path) = item.location_opt.as_ref().and_then(Location::path_opt)
-                    && locations.contains(location_path)
-                {
-                    item.state.cut = true;
-                }
+                item.state.cut = item
+                    .location_opt
+                    .as_ref()
+                    .and_then(Location::path_opt)
+                    .is_some_and(|path| locations.contains(path));
             }
         }
     }
@@ -898,6 +955,7 @@ impl Tab {
 
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
         self.select_focus = None;
+        let paths: FxHashSet<PathBuf> = paths.into_iter().collect();
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = false;
