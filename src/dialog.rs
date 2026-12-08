@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cosmic::app::cosmic::Cosmic;
-use cosmic::app::{Core, Task, context_drawer};
+use cosmic::app::{Core, Task};
 use cosmic::cosmic_config::ConfigSet;
 use cosmic::iced::core::SmolStr;
 use cosmic::iced::core::widget::operation;
@@ -17,7 +17,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::menu::key_bind::Modifier;
 use cosmic::widget::menu::{Action as MenuAction, KeyBind};
-use cosmic::widget::{self, Operation, segmented_button};
+use cosmic::widget::{self, ContextDrawer, Operation, segmented_button};
 use cosmic::{Application, ApplicationExt, Element, cosmic_config, cosmic_theme, executor, theme};
 use mime_guess::{Mime, mime};
 use notify_debouncer_full::notify::{self, RecommendedWatcher};
@@ -826,7 +826,7 @@ impl App {
     }
 
     fn update_config(&mut self) -> Task<Message> {
-        self.core.window.show_context = self.flags.config.dialog.show_details;
+        self.set_show_context(self.flags.config.dialog.show_details);
         let config = self.flags.config.dialog_tab();
         self.tab.config.view = config.view;
         self.update_nav_model();
@@ -1078,11 +1078,7 @@ impl Application for App {
         (app, commands)
     }
 
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
-            return None;
-        }
-
+    fn context_drawer(&self) -> ContextDrawer<'_, Message> {
         match &self.context_page {
             ContextPage::Preview(_, kind) => {
                 let actions = self
@@ -1095,15 +1091,13 @@ impl Application for App {
                             .map(|item| item.preview_actions().map(Message::TabMessage))
                     })
                     .unwrap_or_else(|| widget::space::horizontal().into());
-                Some(
-                    context_drawer::context_drawer(
-                        self.preview(kind).map(Message::TabMessage),
-                        Message::Preview,
-                    )
-                    .actions(actions),
+                widget::context_drawer(
+                    self.preview(kind).map(Message::TabMessage),
+                    Message::Preview,
                 )
+                .actions(actions)
             }
-            _ => None,
+            _ => widget::context_drawer(widget::space::horizontal(), Message::None),
         }
     }
 
@@ -1250,7 +1244,7 @@ impl Application for App {
         }
 
         let show_details = match self.context_page {
-            ContextPage::Preview(..) => self.core.window.show_context,
+            ContextPage::Preview(..) => self.core.show_context(),
             _ => false,
         };
         elements
@@ -1259,12 +1253,10 @@ impl Application for App {
         elements
     }
 
-    fn nav_bar(&self) -> Option<Element<'_, cosmic::Action<Self::Message>>> {
-        if !self.core().nav_bar_active() {
-            return None;
-        }
-
-        let nav_model = self.nav_model()?;
+    fn nav_bar(&self) -> Element<'_, cosmic::Action<Self::Message>> {
+        let Some(nav_model) = self.nav_model() else {
+            return cosmic::widget::space::horizontal().into();
+        };
 
         let mut nav = cosmic::widget::nav_bar(nav_model, |entity| {
             cosmic::action::cosmic(cosmic::app::Action::NavBar(entity))
@@ -1274,16 +1266,9 @@ impl Application for App {
             widget::icon::from_name("media-eject-symbolic")
                 .size(16)
                 .icon(),
-        )
-        .into_container();
+        );
 
-        if !self.core().is_condensed() {
-            nav = nav.max_width(280);
-        }
-
-        Some(Element::from(
-            nav.width(Length::Shrink).height(Length::Fill),
-        ))
+        nav.into()
     }
 
     fn nav_model(&self) -> Option<&segmented_button::SingleSelectModel> {
@@ -2098,7 +2083,7 @@ impl Application for App {
             }),
             self.tab
                 .subscription(
-                    self.core.window.show_context
+                    self.core.show_context()
                         && matches!(
                             self.context_page,
                             ContextPage::Preview(_, PreviewKind::Selected)
