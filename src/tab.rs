@@ -21,13 +21,14 @@ use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
 use icu::datetime::{DateTimeFormatter, fieldsets};
 use mime_guess::{Mime, mime};
-use rustc_hash::FxHashMap;
+use notify_debouncer_full::{DebouncedEvent, notify};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
@@ -563,7 +564,11 @@ pub struct Tab {
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
+    items_cache: VecDeque<(Location, Vec<Item>)>,
 }
+
+const ITEMS_CACHE_LOCATIONS: usize = 3;
+const ITEMS_CACHE_ITEMS: usize = 10_000;
 
 async fn calculate_dir_size(path: &Path, controller: Controller) -> Result<u64, OperationError> {
     let mut total = 0;
@@ -670,6 +675,7 @@ impl Tab {
             time_formatter: time_formatter(config.military_time),
             window_id,
             large_image_manager: LargeImageManager::new(),
+            items_cache: VecDeque::new(),
         }
     }
 
@@ -686,19 +692,116 @@ impl Tab {
         self.items_opt.as_mut()
     }
 
-    pub fn set_items(&mut self, mut items: Vec<Item>) {
-        let highlighted = self
-            .items_opt
-            .as_ref()
-            .and_then(|items| items.iter().enumerate().find(|i| i.1.state.highlighted))
-            .map(|(i, _)| i);
-        let selected = self.selected_locations();
+    /// Returns true if the tab needs a rescan
+    pub(crate) fn apply_notify_events(&mut self, events: &[DebouncedEvent]) -> bool {
+        let Some(path) = self.location.path_opt() else {
+            return false;
+        };
+        let mut modified_paths = FxHashSet::default();
+        for event in events {
+            for event_path in &event.paths {
+                if event_path.starts_with(path) {
+                    if let notify::EventKind::Modify(
+                        notify::event::ModifyKind::Metadata(_) | notify::event::ModifyKind::Data(_),
+                    ) = event.kind
+                    {
+                        modified_paths.insert(event_path);
+                    } else {
+                        // Any other events reload the whole tab
+                        return true;
+                    }
+                }
+            }
+        }
+        if modified_paths.is_empty() {
+            return false;
+        }
+
+        // If metadata or data changed, find the matching item and reload it
+        //TODO: this could be further optimized by looking at what exactly changed
+        if let Some(items) = &mut self.items_opt {
+            for item in items.iter_mut() {
+                let Some(item_path) = item.path_opt() else {
+                    continue;
+                };
+                if !modified_paths.contains(item_path) {
+                    continue;
+                }
+                //TODO: reload more, like mime types?
+                match fs::metadata(item_path) {
+                    Ok(new_metadata) => {
+                        if let ItemMetadata::Path { metadata, .. } = &mut item.metadata {
+                            *metadata = new_metadata;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "failed to reload metadata for {}: {}",
+                            item_path.display(),
+                            err
+                        );
+                    }
+                }
+                //TODO item.thumbnail_opt =
+            }
+        }
+        false
+    }
+
+    fn take_cached_items(&mut self) -> Option<Vec<Item>> {
+        let index = self
+            .items_cache
+            .iter()
+            .position(|(location, _)| *location == self.location)?;
+        let (_, mut items) = self.items_cache.remove(index)?;
         for item in &mut items {
             item.state.selected = false;
-            if let Some(location) = &item.location_opt
-                && selected.contains(location)
-            {
-                item.state.selected = true;
+            item.state.highlighted = false;
+            item.state.overlaps_drag_rect = false;
+            item.state.pos_opt.set(None);
+            item.state.rect_opt.set(None);
+        }
+        Some(items)
+    }
+
+    fn cache_items(&mut self, location: Location, items: Vec<Item>) {
+        self.items_cache.retain(|(cached, _)| *cached != location);
+        if items.len() > ITEMS_CACHE_ITEMS {
+            return;
+        }
+        self.items_cache.push_front((location, items));
+        let mut total = 0;
+        let keep = self
+            .items_cache
+            .iter()
+            .take(ITEMS_CACHE_LOCATIONS)
+            .take_while(|(_, items)| {
+                total += items.len();
+                total <= ITEMS_CACHE_ITEMS
+            })
+            .count();
+        self.items_cache.truncate(keep);
+    }
+
+    pub fn set_items(&mut self, mut items: Vec<Item>) {
+        let old_items = self.items_opt.take().unwrap_or_default();
+        let highlighted = old_items.iter().position(|item| item.state.highlighted);
+        let selected: FxHashSet<Location> = old_items
+            .iter()
+            .filter(|item| item.state.selected)
+            .filter_map(|item| item.location_opt.clone())
+            .collect();
+        let mut old_by_path: FxHashMap<PathBuf, Item> = old_items
+            .into_iter()
+            .filter_map(|item| Some((item.path_opt()?.clone(), item)))
+            .collect();
+        for item in &mut items {
+            item.state.selected = item
+                .location_opt
+                .as_ref()
+                .is_some_and(|location| selected.contains(location));
+            if let Some(old) = item.path_opt().and_then(|path| old_by_path.remove(path)) {
+                item.keep_loaded_from(old);
             }
         }
         self.items_opt = Some(items);
@@ -719,14 +822,14 @@ impl Tab {
     }
 
     pub fn refresh_cut(&mut self, locations: &[PathBuf]) {
+        let locations: FxHashSet<&PathBuf> = locations.iter().collect();
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                item.state.cut = false;
-                if let Some(location_path) = item.location_opt.as_ref().and_then(Location::path_opt)
-                    && locations.contains(location_path)
-                {
-                    item.state.cut = true;
-                }
+                item.state.cut = item
+                    .location_opt
+                    .as_ref()
+                    .and_then(Location::path_opt)
+                    .is_some_and(|path| locations.contains(path));
             }
         }
     }
@@ -898,6 +1001,7 @@ impl Tab {
 
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
         self.select_focus = None;
+        let paths: FxHashSet<PathBuf> = paths.into_iter().collect();
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = false;
@@ -1181,11 +1285,21 @@ impl Tab {
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
-        self.location = location.normalize();
+        let previous_location = std::mem::replace(&mut self.location, location.normalize());
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
         self.edit_location = None;
-        self.items_opt = None;
+        let previous_items = self.items_opt.take();
+        if previous_location == self.location {
+            self.items_opt = previous_items;
+        } else {
+            self.items_opt = self.take_cached_items();
+            if let Some(items) = previous_items
+                && !matches!(previous_location, Location::Search(..))
+            {
+                self.cache_items(previous_location, items);
+            }
+        }
         //TODO: remember scroll by location?
         self.scroll_opt = None;
         self.select_focus = None;
@@ -2630,6 +2744,11 @@ impl Tab {
                                 self.location.path_opt().map(|path| vec![path.clone()]);
                         }
                         self.change_location(&location, history_i_opt);
+                        if self.items_opt.is_some()
+                            && let Some(paths) = &selected_paths
+                        {
+                            self.select_paths(paths.clone());
+                        }
                         commands.push(Command::ChangeLocation(
                             self.title(),
                             location,
