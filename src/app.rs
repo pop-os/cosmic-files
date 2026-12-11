@@ -4924,10 +4924,10 @@ impl Application for App {
                 }
             }
             Message::DndExitTab => {
-                self.nav_dnd_hover = None;
+                self.tab_dnd_hover = None;
             }
             Message::DndDropTab(entity, data, action) => {
-                self.nav_dnd_hover = None;
+                self.tab_dnd_hover = None;
                 if let Some((tab, data)) = self.tab_model.data::<Tab>(entity).zip(data) {
                     let kind = match action {
                         DndAction::Move => ClipboardKind::Cut { is_dnd: true },
