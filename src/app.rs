@@ -779,6 +779,22 @@ impl App {
         !matches!(self.clipboard_cache, ClipboardCache::Empty)
     }
 
+    fn matches_open_with_query(app_name: &str, search_app_name: &str) -> bool {
+        let query = search_app_name.to_lowercase();
+        app_name.to_lowercase().trim().contains(query.trim())
+    }
+
+    fn filter_open_with_apps<'a>(
+        available_apps: &mut Vec<(&'a Arc<MimeApp>, MimeAppMatch)>,
+        search_app_name: &str,
+    ) {
+        available_apps.retain(|(app, _)| Self::matches_open_with_query(&app.name, search_app_name));
+    }
+
+    fn open_with_has_valid_selection(app_count: usize, selected: usize) -> bool {
+        selected < app_count
+    }
+
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
         let t = self.dialog_pages.push_back(page);
         if let Some(focus_id) = focus_id {
@@ -3082,6 +3098,19 @@ impl Application for App {
                 }
             }
             Message::DialogComplete => {
+                if let Some(DialogPage::OpenWith {
+                    mime,
+                    selected,
+                    search_app_name,
+                    ..
+                }) = self.dialog_pages.front()
+                {
+                    let mut available_apps = self.mime_app_cache.get_apps_for_mime(mime, true);
+                    Self::filter_open_with_apps(&mut available_apps, search_app_name);
+                    if !Self::open_with_has_valid_selection(available_apps.len(), *selected) {
+                        return Task::none();
+                    }
+                }
                 if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
                     let mut tasks = vec![task];
                     match dialog_page {
@@ -3172,12 +3201,7 @@ impl Application for App {
                         } => {
                             let mut available_apps =
                                 self.mime_app_cache.get_apps_for_mime(&mime, true);
-                            available_apps.retain(|(app, _)| {
-                                app.name
-                                    .to_lowercase()
-                                    .trim()
-                                    .contains(search_app_name.to_lowercase().as_str().trim())
-                            });
+                            Self::filter_open_with_apps(&mut available_apps, &search_app_name);
 
                             if let Some((app, _)) = available_apps.get(selected) {
                                 if let Some(mut command) =
@@ -3846,9 +3870,12 @@ impl Application for App {
             }
             Message::OpenWithSearchClear => {
                 if let Some(DialogPage::OpenWith {
-                    search_app_name, ..
+                    selected,
+                    search_app_name,
+                    ..
                 }) = self.dialog_pages.front_mut()
                 {
+                    *selected = 0;
                     *search_app_name = String::new();
                 }
             }
@@ -5895,12 +5922,10 @@ impl Application for App {
 
                 let mut column = widget::list_column();
                 let mut available_apps = self.mime_app_cache.get_apps_for_mime(mime, true);
-                available_apps.retain(|(app, _)| {
-                    app.name
-                        .to_lowercase()
-                        .trim()
-                        .contains(search_app_name.to_lowercase().as_str().trim())
-                });
+                Self::filter_open_with_apps(&mut available_apps, search_app_name);
+                let complete_maybe =
+                    Self::open_with_has_valid_selection(available_apps.len(), *selected)
+                        .then_some(Message::DialogComplete);
                 let item_height = 32.0;
                 let mut displayed_default = false;
                 let mut last_kind = MimeAppMatch::Exact;
@@ -5958,7 +5983,7 @@ impl Application for App {
                     .title(fl!("open-with-title", name = name))
                     .primary_action(
                         widget::button::suggested(fl!("open"))
-                            .on_press(Message::DialogComplete)
+                            .on_press_maybe(complete_maybe.clone())
                             .id(CONFIRM_OPEN_WITH_BUTTON_ID.clone()),
                     )
                     .secondary_action(
@@ -5975,12 +6000,12 @@ impl Application for App {
                             Message::DialogUpdate(DialogPage::OpenWith {
                                 path: path.clone(),
                                 mime: mime.clone(),
-                                selected: *selected,
+                                selected: 0,
                                 store_opt: store_opt.clone(),
                                 search_app_name,
                             })
                         })
-                        .on_submit(|_| Message::DialogComplete),
+                        .on_submit_maybe(complete_maybe.map(|maybe| move |_| maybe.clone())),
                     )
                     .control(widget::scrollable(column).height({
                         let max_size = self
@@ -7231,5 +7256,42 @@ pub(crate) mod test_utils {
             path.display(),
             tab_path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod open_with_tests {
+    use super::App;
+
+    #[test]
+    fn open_with_query_filtering_and_selection_bounds() {
+        let apps = ["Text Editor", "COSMIC Edit", "Firefox"];
+        let matching_count = |query: &str| {
+            apps.iter()
+                .filter(|name| App::matches_open_with_query(name, query))
+                .count()
+        };
+
+        assert!(!App::open_with_has_valid_selection(0, 0));
+        assert!(!App::open_with_has_valid_selection(
+            matching_count("zzzznotinstalled"),
+            0
+        ));
+        assert!(App::open_with_has_valid_selection(
+            matching_count("  edit "),
+            0
+        ));
+        assert!(App::open_with_has_valid_selection(
+            matching_count("  edit "),
+            1
+        ));
+        assert!(!App::open_with_has_valid_selection(
+            matching_count("  edit "),
+            2
+        ));
+        assert!(!App::open_with_has_valid_selection(
+            matching_count("firefox"),
+            1
+        ));
     }
 }
