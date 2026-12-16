@@ -1605,6 +1605,7 @@ impl App {
                                 search_location,
                                 term,
                                 tab.config.show_hidden,
+                                self.config.type_to_search != TypeToSearch::Folder,
                                 Instant::now(),
                             ),
                             true,
@@ -2197,6 +2198,13 @@ impl App {
                 .add(
                     settings::item::builder(fl!("type-to-search-recursive")).radio(
                         TypeToSearch::Recursive,
+                        Some(self.config.type_to_search),
+                        Message::SetTypeToSearch,
+                    ),
+                )
+                .add(
+                    settings::item::builder(fl!("type-to-search-folder")).radio(
+                        TypeToSearch::Folder,
                         Some(self.config.type_to_search),
                         Message::SetTypeToSearch,
                     ),
@@ -3338,7 +3346,7 @@ impl Application for App {
                         && let Some(text) = text
                     {
                         match self.config.type_to_search {
-                            TypeToSearch::Recursive => {
+                            TypeToSearch::Recursive | TypeToSearch::Folder => {
                                 let mut term = self.search_get().unwrap_or_default().to_string();
                                 term.push_str(&text);
                                 return self.search_set_active(Some(term));

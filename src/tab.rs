@@ -1428,11 +1428,14 @@ impl Tab {
                     self.date_time_formatter = date_time_formatter(self.config.military_time);
                     self.time_formatter = time_formatter(self.config.military_time);
                 }
-                if show_hidden_changed && let Location::Search(path, term, ..) = &self.location {
+                if show_hidden_changed
+                    && let Location::Search(path, term, _, recursive, _) = &self.location
+                {
                     cd = Some(Location::Search(
                         path.clone(),
                         term.clone(),
                         self.config.show_hidden,
+                        *recursive,
                         Instant::now(),
                     ));
                 }
@@ -4925,11 +4928,12 @@ impl Tab {
         }
 
         // Load search items incrementally
-        if let Location::Search(search_location, term, show_hidden, start) = &self.location {
+        if let Location::Search(search_location, term, show_hidden, recursive, start) = &self.location {
             let location = self.location.clone();
             let search_location = search_location.clone();
             let term = term.clone();
             let show_hidden = *show_hidden;
+            let recursive = *recursive;
             let start = *start;
             #[derive(Debug, Hash, Clone)]
             struct Wrapper {
@@ -4937,6 +4941,7 @@ impl Tab {
                 search_location: SearchLocation,
                 term: String,
                 show_hidden: bool,
+                recursive: bool,
                 start: Instant,
             }
 
@@ -4946,6 +4951,7 @@ impl Tab {
                     search_location: search_location.clone(),
                     term: term.clone(),
                     show_hidden,
+                    recursive,
                     start,
                 },
                 |wrapper| {
@@ -4958,6 +4964,7 @@ impl Tab {
                                 search_location,
                                 term,
                                 show_hidden,
+                                recursive,
                                 start,
                             } = wrapper;
                             //TODO: optimal size?
@@ -4984,6 +4991,7 @@ impl Tab {
                                         &search_location,
                                         &term,
                                         show_hidden,
+                                        recursive,
                                         move |search_item| -> bool {
                                             // Don't send if the result is too old
                                             if let Some(last_modified) =

@@ -143,6 +143,7 @@ impl Favorite {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TypeToSearch {
     Recursive,
+    Folder,
     EnterPath,
     SelectByPrefix,
 }
