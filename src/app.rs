@@ -4897,6 +4897,7 @@ impl Application for App {
                     .is_some_and(|(loc, i)| *loc == location && i.elapsed() >= HOVER_DURATION)
                 {
                     self.nav_dnd_hover = None;
+                    self.activate_nav_model_location(&location);
                     let entity = self.tab_model.active();
                     let title_opt = match self.tab_model.data_mut::<Tab>(entity) {
                         Some(tab) => {
