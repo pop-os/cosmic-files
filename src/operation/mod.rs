@@ -799,10 +799,7 @@ impl Operation {
                                         .map_err(|e| OperationError::from_err(e, &controller))?
                                         .to_str()
                                     {
-                                        let mut file = fs::File::open(path).map_err(|e| {
-                                            OperationError::from_err(e, &controller)
-                                        })?;
-                                        let metadata = file.metadata().map_err(|e| {
+                                        let metadata = fs::symlink_metadata(path).map_err(|e| {
                                             OperationError::from_err(e, &controller)
                                         })?;
 
@@ -821,7 +818,25 @@ impl Operation {
                                             zip_options = zip_options.unix_permissions(mode);
                                         }
 
-                                        if path.is_file() {
+                                        if metadata.file_type().is_symlink() {
+                                            let target = fs::read_link(path).map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
+                                            if let Some(target_str) = target.to_str() {
+                                                archive
+                                                    .add_symlink(
+                                                        relative_path,
+                                                        target_str,
+                                                        zip_options,
+                                                    )
+                                                    .map_err(|e| {
+                                                        OperationError::from_err(e, &controller)
+                                                    })?;
+                                            }
+                                        } else if metadata.is_file() {
+                                            let mut file = fs::File::open(path).map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
                                             let total = metadata.len();
                                             if total >= 4 * 1024 * 1024 * 1024 {
                                                 // The large file option must be enabled for files above 4 GiB
@@ -857,7 +872,7 @@ impl Operation {
                                                     (i as f32 + file_progress) / total_paths as f32;
                                                 controller.set_progress(total_progress);
                                             }
-                                        } else {
+                                        } else if metadata.is_dir() {
                                             archive
                                                 .add_directory(relative_path, zip_options)
                                                 .map_err(|e| {
@@ -1516,6 +1531,66 @@ mod tests {
         assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
         assert_eq!(fs::read_link(&link)?, Path::new("a/FileA"));
         assert_eq!(fs::read_to_string(&link)?, "a");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn compress_and_extract_zip_preserves_symlink() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fs = tempdir()?;
+        let src_dir = fs.path().join("src");
+        fs::create_dir(&src_dir)?;
+        let sub_dir = src_dir.join("sub");
+        fs::create_dir(&sub_dir)?;
+        fs::write(sub_dir.join("nested.txt"), "world")?;
+        fs::write(src_dir.join("target.txt"), "hello")?;
+        std::os::unix::fs::symlink("target.txt", src_dir.join("link.txt"))?;
+        std::os::unix::fs::symlink("sub", src_dir.join("link_dir"))?;
+
+        let archive_path = fs.path().join("out.zip");
+        let (tx, _rx) = mpsc::channel(4);
+        let msg_tx = sync::Mutex::new(tx).into();
+        Operation::Compress {
+            paths: vec![src_dir],
+            to: archive_path.clone(),
+            archive_type: super::ArchiveType::Zip,
+            password: None,
+        }
+        .perform(&msg_tx, Controller::default())
+        .await?;
+
+        let dest = fs.path().join("dest");
+        fs::create_dir(&dest)?;
+        Operation::Extract {
+            paths: Box::new([archive_path]),
+            to: dest.clone(),
+            password: None,
+        }
+        .perform(&msg_tx, Controller::default())
+        .await?;
+
+        let extracted_link = dest.join("out/src/link.txt");
+        assert!(
+            fs::symlink_metadata(&extracted_link)?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&extracted_link)?, Path::new("target.txt"));
+        assert_eq!(fs::read_to_string(&extracted_link)?, "hello");
+
+        let extracted_dir_link = dest.join("out/src/link_dir");
+        assert!(
+            fs::symlink_metadata(&extracted_dir_link)?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&extracted_dir_link)?, Path::new("sub"));
+        assert_eq!(
+            fs::read_to_string(extracted_dir_link.join("nested.txt"))?,
+            "world"
+        );
 
         Ok(())
     }
