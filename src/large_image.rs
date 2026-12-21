@@ -11,6 +11,8 @@ pub const RGBA_BYTES_PER_PIXEL: u64 = 4;
 /// On Windows and macOS, only GPU buffer limits are enforced.
 const SYSTEM_MEMORY_RESERVE_MB: u64 = 500;
 
+const MAX_DECODED_IMAGES: usize = 4;
+
 /// Maximum memory allocation for gallery image decoding in MB.
 /// Gallery mode uses the full memory budget since only one image decodes at a time.
 /// This matches the ThumbCfg max_mem_mb budget for consistency.
@@ -353,6 +355,7 @@ pub struct LargeImageManager {
     decoding_images: HashSet<PathBuf>,
     /// Cache of decoded image handles
     decoded_images: HashMap<PathBuf, widget::image::Handle>,
+    decoded_order: std::collections::VecDeque<PathBuf>,
     /// Display dimensions used for each decoded image (for resize detection)
     decoded_display_sizes: HashMap<PathBuf, (u32, u32)>,
     /// Errors encountered during decoding
@@ -413,7 +416,19 @@ impl LargeImageManager {
             self.decoded_display_sizes.insert(path.clone(), size);
         }
         self.decoding_images.remove(&path);
+        self.mark_used(&path);
+        while self.decoded_order.len() > MAX_DECODED_IMAGES {
+            if let Some(oldest) = self.decoded_order.pop_front() {
+                self.decoded_images.remove(&oldest);
+                self.decoded_display_sizes.remove(&oldest);
+            }
+        }
         true
+    }
+
+    fn mark_used(&mut self, path: &Path) {
+        self.decoded_order.retain(|used| used != path);
+        self.decoded_order.push_back(path.to_path_buf());
     }
 
     pub fn store_error(&mut self, path: PathBuf, error: String) {
@@ -431,6 +446,7 @@ impl LargeImageManager {
             self.decoded_images.len()
         );
         self.decoded_images.clear();
+        self.decoded_order.clear();
     }
 
     pub fn cache_size(&self) -> usize {
@@ -510,6 +526,7 @@ impl LargeImageManager {
         }
 
         if self.get_decoded(path).is_some() && !needs_redecode && !is_currently_decoding {
+            self.mark_used(path);
             let generation = self.decode_generations.get(path).copied().unwrap_or(0);
             return (false, None, generation);
         }
