@@ -37,7 +37,7 @@ operations-running-finished =
     { $running } { $running ->
         [one] operação
        *[other] operações
-    } em andamento ({ $percent }%), { $finished } concluídas...
+    } em andamento ({ $percent }%), { $finished } concluída(s)...
 pause = Pausar
 resume = Continuar
 
@@ -78,7 +78,7 @@ name-no-slashes = O nome não pode conter barras
 ## Open/Save Dialog
 
 cancel = Cancelar
-create = Criar
+create = Criação
 open = Abrir
 open-file = Abrir arquivo
 open-folder = Abrir pasta
@@ -123,7 +123,7 @@ original-file = Arquivo original
 replace-with = Substituir por
 apply-to-all = Aplicar a todos
 keep-both = Manter ambos
-skip = Ignorar
+skip = Pular
 
 ## Set as Executable and Launch Dialog
 
@@ -191,7 +191,7 @@ support = Suporte
 
 ## Add Network Drive
 
-add-network-drive = Adicionar local de rede
+add-network-drive = Adicionar unidade de rede
 connect = Conectar
 connect-anonymously = Conectar anonimamente
 connecting = Conectando...
@@ -415,7 +415,7 @@ show-hidden-files = Mostrar arquivos ocultos
 list-directories-first = Listar pastas primeiro
 gallery-preview = Pré-visualizar
 menu-settings = Configurações...
-menu-about = Sobre o Gestor de Arquivos...
+menu-about = Sobre o gerenciador de arquivos do COSMIC...
 
 ## Sort
 
