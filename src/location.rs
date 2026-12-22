@@ -80,7 +80,8 @@ pub enum Location {
     Network(String, String, Option<PathBuf>),
     Path(PathBuf),
     Recents,
-    Search(SearchLocation, String, bool, Instant),
+
+    Search(SearchLocation, String, bool, bool, Instant),
     Trash,
 }
 
@@ -167,12 +168,15 @@ impl Location {
                 Self::Desktop(path, display.clone(), *desktop_config)
             }
             Self::Path(..) => Self::Path(path),
-            Self::Search(SearchLocation::Path(_), term, show_hidden, time) => Self::Search(
-                SearchLocation::Path(path),
-                term.clone(),
-                *show_hidden,
-                *time,
-            ),
+            Self::Search(SearchLocation::Path(_), term, show_hidden, recursive, time) => {
+                Self::Search(
+                    SearchLocation::Path(path),
+                    term.clone(),
+                    *show_hidden,
+                    *recursive,
+                    *time,
+                )
+            }
 
             other => other.clone(),
         }

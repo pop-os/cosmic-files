@@ -7,6 +7,7 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
     search_location: &SearchLocation,
     term: &str,
     show_hidden: bool,
+    recursive: bool,
     callback: F,
 ) {
     if term.is_empty() {
@@ -27,11 +28,16 @@ pub fn scan_search<F: Fn(SearchItem) -> bool + Sync>(
 
     match search_location {
         SearchLocation::Path(tab_path) => {
-            ignore::WalkBuilder::new(tab_path)
+            let mut builder = ignore::WalkBuilder::new(tab_path);
+            builder
                 .standard_filters(false)
                 .hidden(!show_hidden)
                 //TODO: only use this on supported targets
-                .same_file_system(true)
+                .same_file_system(true);
+            if !recursive {
+                builder.max_depth(Some(1));
+            }
+            builder
                 .build_parallel()
                 .run(|| {
                     Box::new(|entry_res| {
