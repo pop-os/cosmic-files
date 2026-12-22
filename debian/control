@@ -16,5 +16,5 @@ Homepage: https://github.com/pop-os/cosmic-files
 
 Package: cosmic-files
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}, xdg-utils
+Depends: ${misc:Depends}, ${shlibs:Depends}, xdg-utils, libheif-plugin-libde265
 Description: Cosmic File Manager
