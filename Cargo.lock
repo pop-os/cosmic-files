@@ -1319,6 +1319,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cosmic-bg-config"
+version = "1.12.0"
+source = "git+https://github.com/pop-os/cosmic-bg#54c39c4f387b1bdc3aecd75071342026b7d8aef3"
+dependencies = [
+ "cosmic-config",
+ "derive_setters",
+ "image",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "cosmic-client-toolkit"
 version = "0.2.0"
 source = "git+https://github.com/pop-os/cosmic-protocols#7410f60f26c711ee4b69e42453cb913fbfeb1922"
@@ -1370,6 +1382,7 @@ dependencies = [
  "bstr",
  "bzip2",
  "compio",
+ "cosmic-bg-config",
  "cosmic-client-toolkit",
  "cosmic-mime-apps",
  "dirs 7.0.0",
