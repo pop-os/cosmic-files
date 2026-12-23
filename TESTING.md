@@ -43,6 +43,9 @@ This document provides a regression testing checklist for COSMIC Files. The chec
 ### External filesystems
 
 - [ ] Add a network drive (e.g. SFTP) and navigate into it.
+  - [ ] Pinning the network drive to the sidebar saves the share root with its displayed name.
+  - [ ] Disconnect from the network drive.
+  - [ ] Reconnect to the network drive using the pin.
 - [ ] Plug in a USB drive; able to mount, browse, and eject.
 
 ### Integrations
