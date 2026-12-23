@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 
 use crate::format_size;
 use crate::item::ItemMetadata;
-use crate::large_image::{exceeds_memory_limit, should_use_tiling};
+use crate::large_image::{decode_with_orientation, exceeds_memory_limit, should_use_tiling};
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
 
@@ -147,13 +147,15 @@ impl ItemThumbnail {
             let dyn_img = match image::ImageReader::open(path)
                 .and_then(image::ImageReader::with_guessed_format)
             {
-                Ok(mut reader) => {
+                Ok(reader) => {
                     let mut limits = image::Limits::default();
                     let max_ram = max_mem * 1000 * 1000 / jobs as u64;
                     limits.max_alloc = Some(max_ram);
-                    reader.limits(limits);
-                    match reader.decode() {
-                        Ok(reader) => Some(reader),
+                    match decode_with_orientation(reader, limits) {
+                        Ok((mut image, orientation)) => {
+                            image.apply_orientation(orientation);
+                            Some(image)
+                        }
                         Err(err) => {
                             log::warn!("failed to decode {}: {}", path.display(), err);
                             None

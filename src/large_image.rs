@@ -1,6 +1,8 @@
 use cosmic::widget;
-use image::ImageReader;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits};
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Seek};
 use std::path::{Path, PathBuf};
 
 /// Bytes per pixel in RGBA format (Red, Green, Blue, Alpha = 4 bytes)
@@ -254,6 +256,18 @@ pub fn check_memory_available(width: u32, height: u32) -> (bool, Option<String>)
     check_ram_available(width, height)
 }
 
+pub fn decode_with_orientation<R: BufRead + Seek>(
+    mut reader: ImageReader<R>,
+    mut limits: Limits,
+) -> ImageResult<(DynamicImage, Orientation)> {
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((DynamicImage::from_decoder(decoder)?, orientation))
+}
+
 /// Decode a large image asynchronously in a blocking thread pool.
 ///
 /// This function is used for gallery mode where full-resolution images need to be loaded.
@@ -272,20 +286,19 @@ pub async fn decode_large_image(
         match image::ImageReader::open(&path) {
             Ok(reader) => {
                 match reader.with_guessed_format() {
-                    Ok(mut reader) => {
+                    Ok(reader) => {
                         // Note: image crate uses decimal MB (1000^2), not binary MB (1024^2)
                         let mut limits = image::Limits::default();
                         limits.max_alloc = Some(GALLERY_MEMORY_LIMIT_MB * DECIMAL_MB_TO_BYTES);
-                        reader.limits(limits);
 
-                        match reader.decode() {
-                            Ok(img) => {
+                        match decode_with_orientation(reader, limits) {
+                            Ok((img, orientation)) => {
                                 let rgba = img.into_rgba8();
                                 let orig_width = rgba.width();
                                 let orig_height = rgba.height();
 
                                 // Resize if target dimensions provided
-                                let (final_img, width, height) = if let Some((target_w, target_h)) = target_dimensions {
+                                let final_img = if let Some((target_w, target_h)) = target_dimensions {
                                     log::info!(
                                         "Resizing {}x{} -> {}x{} for memory optimization: {}",
                                         orig_width, orig_height, target_w, target_h,
@@ -310,17 +323,20 @@ pub async fn decode_large_image(
                                         (orig_width as u64 * orig_height as u64 * 4) / MB_TO_BYTES
                                     );
 
-                                    (resized, resized_w, resized_h)
+                                    resized
                                 } else {
                                     log::info!(
                                         "Decoded {}x{} image at full resolution: {}",
                                         orig_width, orig_height,
                                         path.display()
                                     );
-                                    (rgba, orig_width, orig_height)
+                                    rgba
                                 };
 
-                                let pixels = final_img.into_raw();
+                                let mut final_img = DynamicImage::ImageRgba8(final_img);
+                                final_img.apply_orientation(orientation);
+                                let (width, height) = (final_img.width(), final_img.height());
+                                let pixels = final_img.into_rgba8().into_raw();
                                 Some((path, width, height, pixels))
                             }
                             Err(e) => {
