@@ -134,8 +134,8 @@ settings = Налаштування
 appearance = Вигляд
 theme = Тема
 match-desktop = Підігнати під стільницю
-dark = Темна
-light = Світла
+dark = Темний
+light = Світлий
 # Context menu
 add-to-sidebar = Додати до бічної панелі
 new-file = Новий файл...
@@ -158,7 +158,7 @@ new-tab = Нова вкладка
 new-window = Нове вікно
 rename = Перейменувати...
 close-tab = Закрити вкладку
-quit = Завершити
+quit = Вийти
 
 ## Edit
 

@@ -3,7 +3,7 @@
 
 use crate::scan::has_recents;
 use crate::trash::TrashItem;
-use cosmic::app::{self, Core, Task, context_drawer};
+use cosmic::app::{self, Core, Task};
 use cosmic::core::Auto;
 use cosmic::cosmic_config::{self, ConfigSet};
 use cosmic::iced::clipboard::dnd::DndAction;
@@ -36,7 +36,7 @@ use cosmic::widget::dnd_destination::DragId;
 use cosmic::widget::menu::action::MenuAction;
 use cosmic::widget::menu::key_bind::KeyBind;
 use cosmic::widget::segmented_button::{self, Entity, ReorderEvent};
-use cosmic::widget::{self, icon, settings, space};
+use cosmic::widget::{self, ContextDrawer, icon, settings, space};
 use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, surface, theme};
 use mime_guess::Mime;
 use notify_debouncer_full::notify::{self, RecommendedWatcher};
@@ -2362,7 +2362,7 @@ impl Application for App {
         core.window.context_is_overlay = false;
         match flags.mode {
             Mode::App => {
-                core.window.show_context = flags.config.show_details;
+                core.set_show_context(flags.config.show_details);
             }
             Mode::Desktop => {
                 core.window.content_container = false;
@@ -2513,12 +2513,10 @@ impl Application for App {
         (app, Task::batch(commands))
     }
 
-    fn nav_bar(&self) -> Option<Element<'_, cosmic::Action<Self::Message>>> {
-        if !self.core.nav_bar_active() {
-            return None;
-        }
-
-        let nav_model = self.nav_model()?;
+    fn nav_bar(&self) -> Element<'_, cosmic::Action<Self::Message>> {
+        let Some(nav_model) = self.nav_model() else {
+            return cosmic::widget::space::horizontal().into();
+        };
 
         let mut nav = cosmic::widget::nav_bar(nav_model, |entity| {
             cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity))
@@ -2544,15 +2542,7 @@ impl Application for App {
                 .on_surface_action(|action| cosmic::Action::Surface(action.flatten()))
         }
 
-        let mut nav = nav.into_container();
-
-        if !self.core.is_condensed() {
-            nav = nav.max_width(280);
-        }
-
-        Some(Element::from(
-            nav.width(Length::Shrink).height(Length::Fill),
-        ))
+        nav.into()
     }
 
     fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Self::Message>>>> {
@@ -2786,7 +2776,7 @@ impl Application for App {
     fn on_context_drawer(&mut self) -> Task<Self::Message> {
         if let ContextPage::Preview(..) = self.context_page {
             // Persist state of preview page
-            if self.core.window.show_context != self.config.show_details {
+            if self.core.show_context() != self.config.show_details {
                 return self.update(Message::Preview(None));
             }
         }
@@ -2813,7 +2803,7 @@ impl Application for App {
         // Why: It'd be weird to close everything all at once
         // Usually, the Escape key (for example) closes menus and panes one by one instead
         // of closing everything on one press
-        if self.core.window.show_context {
+        if self.core.show_context() {
             self.set_show_context(false);
             return cosmic::task::message(cosmic::action::app(Message::SetShowDetails(false)));
         }
@@ -4203,7 +4193,7 @@ impl Application for App {
                     Mode::App => {
                         let show_details = !self.config.show_details;
                         self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
-                        self.core.window.show_context = show_details;
+                        self.set_show_context(show_details);
                         return cosmic::task::message(Message::SetShowDetails(show_details));
                     }
                     Mode::Desktop => {
@@ -4778,7 +4768,7 @@ impl Application for App {
                 if self.context_page == context_page
                     || matches!(self.context_page, ContextPage::Preview(_, _))
                 {
-                    self.set_show_context(!self.core.window.show_context);
+                    self.toggle_show_context();
                 } else {
                     self.set_show_context(true);
                 }
@@ -4786,7 +4776,7 @@ impl Application for App {
                 // Preview status is preserved across restarts
                 if matches!(self.context_page, ContextPage::Preview(_, _)) {
                     return cosmic::task::message(cosmic::action::app(Message::SetShowDetails(
-                        self.core.window.show_context,
+                        self.core.show_context(),
                     )));
                 }
             }
@@ -4807,9 +4797,10 @@ impl Application for App {
                             for path in &*recently_trashed {
                                 for item in &items {
                                     if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path {
-                                            paths.push(entry.clone());
-                                        }
+                                        && &entry.original_path == path
+                                    {
+                                        paths.push(entry.clone());
+                                    }
                                 }
                             }
                         }
@@ -4950,6 +4941,7 @@ impl Application for App {
                     .is_some_and(|(loc, i)| *loc == location && i.elapsed() >= HOVER_DURATION)
                 {
                     self.nav_dnd_hover = None;
+                    self.activate_nav_model_location(&location);
                     let entity = self.tab_model.active();
                     let title_opt = match self.tab_model.data_mut::<Tab>(entity) {
                         Some(tab) => {
@@ -4977,10 +4969,10 @@ impl Application for App {
                 }
             }
             Message::DndExitTab => {
-                self.nav_dnd_hover = None;
+                self.tab_dnd_hover = None;
             }
             Message::DndDropTab(entity, data, action) => {
-                self.nav_dnd_hover = None;
+                self.tab_dnd_hover = None;
                 if let Some((tab, data)) = self.tab_model.data::<Tab>(entity).zip(data) {
                     let kind = match action {
                         DndAction::Move => ClipboardKind::Cut { is_dnd: true },
@@ -5440,18 +5432,13 @@ impl Application for App {
         Task::none()
     }
 
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
-            return None;
-        }
-
-        Some(match &self.context_page {
-            ContextPage::About => context_drawer::about(
-                &self.about,
-                |url| Message::LaunchUrl(url.to_string()),
+    fn context_drawer(&self) -> ContextDrawer<'_, Message> {
+        match &self.context_page {
+            ContextPage::About => widget::context_drawer(
+                widget::about(&self.about, |url| Message::LaunchUrl(url.to_string())),
                 Message::ToggleContextPage(ContextPage::About),
             ),
-            ContextPage::EditHistory => context_drawer::context_drawer(
+            ContextPage::EditHistory => widget::context_drawer(
                 self.edit_history(),
                 Message::ToggleContextPage(ContextPage::EditHistory),
             )
@@ -5467,7 +5454,7 @@ impl Application for App {
                         .on_submit(|_| Message::NetworkDriveSubmit);
                     widget::button::standard(fl!("connect")).on_press(Message::NetworkDriveSubmit)
                 };
-                context_drawer::context_drawer(
+                widget::context_drawer(
                     self.network_drive(),
                     Message::ToggleContextPage(ContextPage::NetworkDrive),
                 )
@@ -5498,19 +5485,19 @@ impl Application for App {
                         }
                     })
                     .unwrap_or_else(|| widget::space::horizontal().into());
-                context_drawer::context_drawer(
+                widget::context_drawer(
                     self.preview(entity_opt, kind, true)
                         .map(move |x| Message::TabMessage(Some(entity), x)),
                     Message::ToggleContextPage(ContextPage::Preview(Some(entity), kind.clone())),
                 )
                 .actions(actions)
             }
-            ContextPage::Settings => context_drawer::context_drawer(
+            ContextPage::Settings => widget::context_drawer(
                 self.settings(),
                 Message::ToggleContextPage(ContextPage::Settings),
             )
             .title(fl!("settings")),
-        })
+        }
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -6993,7 +6980,7 @@ impl Application for App {
         let mut selected_previews = Vec::new();
         match self.mode {
             Mode::App => {
-                if self.core.window.show_context
+                if self.core.show_context()
                     && let ContextPage::Preview(entity_opt, PreviewKind::Selected) =
                         self.context_page
                 {
