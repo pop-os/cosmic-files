@@ -1410,6 +1410,7 @@ dependencies = [
  "serde",
  "sha2",
  "shlex",
+ "slab",
  "slotmap",
  "tar",
  "tempfile",

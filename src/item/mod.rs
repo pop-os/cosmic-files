@@ -30,7 +30,7 @@ mod thumbnail;
 pub use self::fs_kind::FsKind;
 pub use self::metadata::ItemMetadata;
 pub use self::state::ItemState;
-pub use self::thumbnail::ItemThumbnail;
+pub use self::thumbnail::{ItemThumbnail, ThumbnailRequest, generate_thumbnails};
 
 static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(|| {
     let mut special_dirs = FxHashMap::default();

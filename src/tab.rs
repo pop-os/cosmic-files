@@ -73,8 +73,8 @@ pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32
 
 // Thumbnail generation semaphore - limits parallel thumbnail workers
 // Uses 4 workers for balanced throughput and memory usage
-pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::const_new(num_cpus::get().min(4)));
+pub static THUMB_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(num_cpus::get().min(4))));
 
 pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptions, bool)>> =
     LazyLock::new(|| {
@@ -546,6 +546,7 @@ pub struct Tab {
     pub history: Vec<Location>,
     pub config: TabConfig,
     pub thumb_config: ThumbCfg,
+    thumbnail_requests: tokio::sync::watch::Sender<Vec<crate::item::ThumbnailRequest>>,
     pub sort_name: HeadingOptions,
     pub sort_direction: bool,
     pub gallery: bool,
@@ -653,6 +654,7 @@ impl Tab {
             history,
             config,
             thumb_config,
+            thumbnail_requests: tokio::sync::watch::Sender::new(Vec::new()),
             sort_name,
             sort_direction,
             gallery: false,
@@ -4617,7 +4619,8 @@ impl Tab {
     pub fn subscription(&self, preview: bool) -> Subscription<Message> {
         //TODO: how many thumbnail loads should be in flight at once?
         let jobs = self.thumb_config.jobs.get() as usize;
-        let mut subscriptions = Vec::with_capacity(jobs + 3);
+        let mut subscriptions = Vec::with_capacity(4);
+        let mut thumbnail_requests = Vec::new();
 
         if let Some(items) = &self.items_opt {
             //TODO: move to function
@@ -4752,95 +4755,15 @@ impl Tab {
                         (max_mb, max_jobs)
                     };
 
-                    #[derive(Clone)]
-                    struct Wrapper {
-                        path: PathBuf,
-                        metadata: ItemMetadata,
-                        mime: mime::Mime,
-                        effective_max_mb: u64,
-                        effective_jobs: usize,
-                        max_size: u64,
-                    }
-
-                    impl Hash for Wrapper {
-                        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                            self.path.hash(state);
-                        }
-                    }
-
-                    subscriptions.push(Subscription::run_with(
-                        Wrapper {
-                            path: path.clone(),
-                            metadata,
-                            mime,
-                            effective_max_mb,
-                            effective_jobs,
-                            max_size,
-                        },
-                        |wrapper| {
-                            let Wrapper {
-                                path,
-                                metadata,
-                                mime,
-                                effective_max_mb,
-                                effective_jobs,
-                                max_size,
-                            } = wrapper.clone();
-                            stream::channel(
-                                1,
-                                move |mut output: futures::channel::mpsc::Sender<_>| async move {
-                                    while crate::operation::is_actively_writing_to(&path) {
-                                        crate::operation::actively_writing_tick().await;
-                                    }
-
-                                    let message = {
-                                        let path = path.clone();
-
-                                        // Acquire semaphore permit
-                                        let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
-
-                                        tokio::task::spawn_blocking(move || {
-                                            let start = Instant::now();
-                                            let thumbnail = ItemThumbnail::new(
-                                                &path,
-                                                metadata,
-                                                mime,
-                                                THUMBNAIL_SIZE,
-                                                effective_max_mb,
-                                                effective_jobs,
-                                                max_size,
-                                            );
-                                            log::debug!(
-                                                "thumbnailed {} in {:?}",
-                                                path.display(),
-                                                start.elapsed()
-                                            );
-                                            Message::Thumbnail(path, thumbnail)
-                                        })
-                                        .await
-                                        .unwrap()
-                                    };
-
-                                    match output.send(message).await {
-                                        Ok(()) => {}
-                                        Err(err) => {
-                                            log::warn!(
-                                                "failed to send thumbnail for {}: {}",
-                                                path.display(),
-                                                err
-                                            );
-                                        }
-                                    }
-
-                                    std::future::pending().await
-                                },
-                            )
-                        },
-                    ));
-                }
-
-                if subscriptions.len() >= jobs {
-                    break;
+                    thumbnail_requests.push(crate::item::ThumbnailRequest {
+                        path,
+                        metadata,
+                        mime,
+                        thumbnail_size: THUMBNAIL_SIZE,
+                        max_mem: effective_max_mb,
+                        jobs: effective_jobs,
+                        max_size_mb: max_size,
+                    });
                 }
             }
 
@@ -4923,6 +4846,55 @@ impl Tab {
                 }
             }
         }
+
+        self.thumbnail_requests.send_if_modified(|requests| {
+            if requests
+                .iter()
+                .map(|request| &request.path)
+                .eq(thumbnail_requests.iter().map(|request| &request.path))
+            {
+                false
+            } else {
+                *requests = thumbnail_requests;
+                true
+            }
+        });
+
+        struct ThumbnailWorker {
+            id: widget::Id,
+            jobs: usize,
+            requests: tokio::sync::watch::Receiver<Vec<crate::item::ThumbnailRequest>>,
+        }
+
+        impl Hash for ThumbnailWorker {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+                self.jobs.hash(state);
+            }
+        }
+
+        subscriptions.push(
+            Subscription::run_with(
+                ThumbnailWorker {
+                    id: self.scrollable_id.clone(),
+                    jobs,
+                    requests: self.thumbnail_requests.subscribe(),
+                },
+                |worker| {
+                    let jobs = worker.jobs;
+                    let requests = worker.requests.clone();
+                    stream::channel(1, move |output| {
+                        crate::item::generate_thumbnails(
+                            THUMB_SEMAPHORE.clone(),
+                            jobs,
+                            requests,
+                            output,
+                        )
+                    })
+                },
+            )
+            .map(|(path, thumbnail)| Message::Thumbnail(path, thumbnail)),
+        );
 
         // Load search items incrementally
         if let Location::Search(search_location, term, show_hidden, start) = &self.location {
