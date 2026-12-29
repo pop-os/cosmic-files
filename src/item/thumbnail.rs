@@ -1,5 +1,6 @@
 use cosmic::widget;
-use image::{DynamicImage, ImageReader};
+use image::{DynamicImage, ImageReader, RgbaImage};
+use libheif_rs::{ColorSpace as HeifColorSpace, HeifContext, LibHeif, RgbChroma};
 use mime_guess::mime;
 use std::fs::{self, File};
 use std::io::Read;
@@ -144,25 +145,35 @@ impl ItemThumbnail {
             }
 
             tried_supported_file = true;
-            let dyn_img = match image::ImageReader::open(path)
-                .and_then(image::ImageReader::with_guessed_format)
-            {
-                Ok(mut reader) => {
-                    let mut limits = image::Limits::default();
-                    let max_ram = max_mem * 1000 * 1000 / jobs as u64;
-                    limits.max_alloc = Some(max_ram);
-                    reader.limits(limits);
-                    match reader.decode() {
-                        Ok(reader) => Some(reader),
-                        Err(err) => {
-                            log::warn!("failed to decode {}: {}", path.display(), err);
-                            None
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_lowercase)
+                .unwrap_or_default();
+
+            let dyn_img = if matches!(extension.as_str(), "heif" | "heic") {
+                Self::load_heif(path)
+            } else {
+                match image::ImageReader::open(path)
+                    .and_then(image::ImageReader::with_guessed_format)
+                {
+                    Ok(mut reader) => {
+                        let mut limits = image::Limits::default();
+                        let max_ram = max_mem * 1000 * 1000 / jobs as u64;
+                        limits.max_alloc = Some(max_ram);
+                        reader.limits(limits);
+                        match reader.decode() {
+                            Ok(reader) => Some(reader),
+                            Err(err) => {
+                                log::warn!("failed to decode {}: {}", path.display(), err);
+                                None
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    log::warn!("failed to read {}: {}", path.display(), err);
-                    None
+                    Err(err) => {
+                        log::warn!("failed to read {}: {}", path.display(), err);
+                        None
+                    }
                 }
             };
 
@@ -281,6 +292,42 @@ impl ItemThumbnail {
         }
 
         Self::NotImage
+    }
+
+    fn load_heif(path: &Path) -> Option<DynamicImage> {
+        let lib = LibHeif::new();
+        let ctx = HeifContext::read_from_file(path.to_str()?).ok()?;
+
+        let handle = ctx.primary_image_handle().ok()?;
+
+        let img = lib
+            .decode(&handle, HeifColorSpace::Rgb(RgbChroma::Rgba), None)
+            .ok()?;
+
+        let plane = img.planes().interleaved?;
+
+        let width = img.width();
+        let height = img.height();
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let stride = plane.stride;
+        let row_bytes = width as usize * 4;
+        if stride < row_bytes || plane.data.len() < stride * height as usize {
+            return None;
+        }
+        // Copy row-by-row: the plane stride may exceed the packed row width.
+        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+        for y in 0..height as usize {
+            let row_start = y * stride;
+            pixels.extend_from_slice(&plane.data[row_start..row_start + row_bytes]);
+        }
+
+        let rgba_image =
+            RgbaImage::from_raw(width, height, pixels).expect("pixel buffer matches dimensions");
+
+        Some(DynamicImage::ImageRgba8(rgba_image))
     }
 
     fn generate_thumbnail_external(

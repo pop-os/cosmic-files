@@ -56,6 +56,7 @@ recently-used-xbel = "1.2.0"
 md-5 = "0.11"
 sha2 = "0.11"
 png = "0.18"
+libheif-rs = { version = "2.7.0", default-features = false, features = ["v1_17"] }
 jxl-image-rs-integration = "0.8"
 num_cpus = "1.17.0"
 filetime = "0.2"
