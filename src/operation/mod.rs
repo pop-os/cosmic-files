@@ -728,18 +728,16 @@ impl Operation {
                             }
                         }
 
+                        let file = fs::File::create_new(&to)
+                            .map_err(|e| OperationError::from_err(e, &controller))?;
+                        let mut partial = RemoveOnDrop(Some(to.as_path()));
+
                         match archive_type {
                             ArchiveType::Tgz => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(|w| {
-                                        flate2::write::GzEncoder::new(
-                                            w,
-                                            flate2::Compression::default(),
-                                        )
-                                    })
-                                    .map(tar::Builder::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                                    io::BufWriter::new(file),
+                                    flate2::Compression::default(),
+                                ));
 
                                 let total_paths = paths.len();
                                 for (i, path) in paths.iter().enumerate() {
@@ -766,14 +764,16 @@ impl Operation {
                                 }
 
                                 archive
-                                    .finish()
+                                    .into_inner()
+                                    .and_then(flate2::write::GzEncoder::finish)
+                                    .and_then(|w| {
+                                        w.into_inner().map_err(io::IntoInnerError::into_error)
+                                    })
+                                    .and_then(|file| file.sync_all())
                                     .map_err(|e| OperationError::from_err(e, &controller))?;
                             }
                             ArchiveType::Zip => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(zip::ZipWriter::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                let mut archive = zip::ZipWriter::new(io::BufWriter::new(file));
 
                                 let total_paths = paths.len();
                                 let mut buffer = vec![0; 4 * 1024 * 1024];
@@ -869,10 +869,15 @@ impl Operation {
 
                                 archive
                                     .finish()
+                                    .map_err(|e| OperationError::from_err(e, &controller))?
+                                    .into_inner()
+                                    .map_err(io::IntoInnerError::into_error)
+                                    .and_then(|file| file.sync_all())
                                     .map_err(|e| OperationError::from_err(e, &controller))?;
                             }
                         }
 
+                        partial.0 = None;
                         Ok(op_sel)
                     },
                 )
@@ -1227,6 +1232,16 @@ impl Operation {
         controller_clone.set_progress(1.0);
 
         paths
+    }
+}
+
+struct RemoveOnDrop<'a>(Option<&'a Path>);
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            _ = fs::remove_file(path);
+        }
     }
 }
 
