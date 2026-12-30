@@ -32,7 +32,7 @@ serde = { version = "1", features = ["serde_derive"] }
 shlex = { version = "2.0" }
 tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["process", "sync"] }
+tokio = { version = "1", features = ["macros", "process", "rt", "sync"] }
 url = "2.5"
 walkdir = "2.5.0"
 wayland-client = { version = "0.31.15", optional = true }
