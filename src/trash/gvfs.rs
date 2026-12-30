@@ -67,7 +67,7 @@ pub fn original_path_for_trash_child(p: &Path) -> Option<PathBuf> {
     let info = std::fs::read_to_string(root.join("info").join(trashinfo_name)).ok()?;
     let orig = percent_decode(info.lines().find_map(|l| l.strip_prefix("Path="))?.trim())?;
     let rel = p.strip_prefix(files.join(top)).ok()?;
-    let mut result = PathBuf::from(&orig);
+    let mut result = root.parent()?.join(&orig);
     if !rel.as_os_str().is_empty() {
         result.push(rel);
     }
@@ -310,6 +310,9 @@ impl TrashExt for Trash {
     }
 
     fn restore(item: TrashItem) -> Result<(), String> {
+        if let Some(parent) = item.original_path.parent() {
+            fs::create_dir_all(parent).map_err(err_str)?;
+        }
         let dest = gio::File::for_path(&item.original_path);
         item.file
             .move_(
