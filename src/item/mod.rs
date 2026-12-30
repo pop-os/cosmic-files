@@ -25,12 +25,12 @@ use crate::{fl, format_size, mime_app};
 mod fs_kind;
 mod metadata;
 mod state;
-mod thumbnail;
+pub mod thumbnail;
 
 pub use self::fs_kind::FsKind;
 pub use self::metadata::ItemMetadata;
 pub use self::state::ItemState;
-pub use self::thumbnail::ItemThumbnail;
+pub use self::thumbnail::{ItemThumbnail, ThumbnailEvent, ThumbnailRequest};
 
 static SPECIAL_DIRS: LazyLock<FxHashMap<PathBuf, &'static str>> = LazyLock::new(|| {
     let mut special_dirs = FxHashMap::default();

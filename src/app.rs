@@ -65,7 +65,10 @@ use crate::config::{
     TimeConfig, TypeToSearch,
 };
 use crate::dialog::{Dialog, DialogKind, DialogMessage, DialogResult, DialogSettings};
-use crate::item::{FsKind, Item, ItemMetadata, folder_icon_symbolic, item_from_path};
+use crate::item::{
+    FsKind, Item, ItemMetadata, ThumbnailEvent, ThumbnailRequest, folder_icon_symbolic,
+    item_from_path, thumbnail,
+};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
@@ -423,6 +426,7 @@ pub enum Message {
     Preview(Option<Entity>),
     ReloadMimeAppCache,
     ReorderTab(ReorderEvent),
+    RequestThumbnails,
     RescanRecents,
     RescanTrash,
     RemoveFromRecents(Option<Entity>),
@@ -454,6 +458,7 @@ pub enum Message {
         Option<Vec<PathBuf>>,
     ),
     TabView(Option<Entity>, tab::View),
+    Thumbnail(ThumbnailEvent),
     TimeConfigChange(TimeConfig),
     ToggleContextPage(ContextPage),
     ToggleFoldersFirst,
@@ -757,6 +762,8 @@ pub struct App {
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     surface_names: FxHashMap<WindowId, String>,
     toasts: widget::toaster::Toasts<Message>,
+    thumbnail_sender_opt: Option<mpsc::Sender<ThumbnailRequest>>,
+    thumbnail_pending: FxHashSet<PathBuf>,
     watcher_opt: Option<(
         Debouncer<RecommendedWatcher, RecommendedCache>,
         FxHashSet<PathBuf>,
@@ -1841,6 +1848,24 @@ impl App {
         Task::none()
     }
 
+    fn request_thumbnails(&mut self) {
+        let Some(sender) = &self.thumbnail_sender_opt else {
+            return;
+        };
+        let active = self.tab_model.active();
+        let mut requests = std::iter::once(active)
+            .chain(self.tab_model.iter().filter(|&e| e != active))
+            .filter_map(|entity| self.tab_model.data::<Tab>(entity))
+            .flat_map(Tab::thumbnail_requests)
+            .filter(|request| self.thumbnail_pending.insert(request.path.clone()));
+        while let Ok(permit) = sender.try_reserve() {
+            let Some(request) = requests.next() else {
+                break;
+            };
+            permit.send(request);
+        }
+    }
+
     fn update_title(&mut self) -> Task<Message> {
         let window_title = match self.tab_model.text(self.tab_model.active()) {
             Some(tab_title) => format!("{tab_title} — {}", fl!("cosmic-files")),
@@ -2424,6 +2449,8 @@ impl Application for App {
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             surface_names: FxHashMap::default(),
             toasts: widget::toaster::Toasts::new(Message::CloseToast),
+            thumbnail_sender_opt: None,
+            thumbnail_pending: FxHashSet::default(),
             watcher_opt: None,
             windows: FxHashMap::default(),
             nav_dnd_hover: None,
@@ -4201,6 +4228,9 @@ impl Application for App {
             Message::ReloadMimeAppCache => {
                 self.mime_app_cache.reload();
             }
+            Message::RequestThumbnails => {
+                self.request_thumbnails();
+            }
             Message::RescanRecents => {
                 return self.rescan_recents();
             }
@@ -4358,6 +4388,7 @@ impl Application for App {
                     }
                     self.activate_nav_model_location(&tab.location.clone());
                 }
+                tasks.push(Task::done(cosmic::action::app(Message::RequestThumbnails)));
                 tasks.push(self.update_title());
                 return Task::batch(tasks);
             }
@@ -4643,6 +4674,7 @@ impl Application for App {
                         }
                     }
                 }
+                self.request_thumbnails();
                 return Task::batch(commands);
             }
             Message::TabNew => {
@@ -4693,6 +4725,8 @@ impl Application for App {
                             }))
                         }));
 
+                        tasks.push(Task::done(cosmic::action::app(Message::RequestThumbnails)));
+
                         return Task::batch(tasks);
                     }
                 }
@@ -4714,6 +4748,19 @@ impl Application for App {
                 if let Some(tab) = self.tab_model.active_data_mut::<Tab>() {
                     tab.refresh_cut(&paths);
                 }
+            }
+            Message::Thumbnail(ThumbnailEvent::Ready(sender)) => {
+                self.thumbnail_sender_opt = Some(sender);
+                self.thumbnail_pending.clear();
+                self.request_thumbnails();
+            }
+            Message::Thumbnail(ThumbnailEvent::Thumbnail(path, thumbnail)) => {
+                self.thumbnail_pending.remove(&path);
+                let entities: Box<[_]> = self.tab_model.iter().collect();
+                return Task::batch(entities.into_iter().map(|entity| {
+                    let message = tab::Message::Thumbnail(path.clone(), thumbnail.clone());
+                    self.update(Message::TabMessage(Some(entity), message))
+                }));
             }
             Message::TimeConfigChange(time_config) => {
                 self.config.tab.military_time = time_config.military_time;
@@ -6954,6 +7001,8 @@ impl Application for App {
                 .map(|(entity, tab_msg)| Message::TabMessage(Some(entity), tab_msg)),
             )
         }));
+
+        subscriptions.push(thumbnail::subscription(self.config.thumb_cfg).map(Message::Thumbnail));
 
         if let Some(dialog) = &self.file_dialog_opt {
             subscriptions.push(dialog.subscription());

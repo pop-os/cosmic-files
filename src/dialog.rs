@@ -29,6 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
+use tokio::sync::mpsc;
 
 use crate::app::{
     Action, ContextPage, Message as AppMessage, PreviewItem, PreviewKind, REPLACE_BUTTON_ID,
@@ -36,7 +37,9 @@ use crate::app::{
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
-use crate::item::{Item, ItemMetadata, folder_icon_symbolic};
+use crate::item::{
+    Item, ItemMetadata, ThumbnailEvent, ThumbnailRequest, folder_icon_symbolic, thumbnail,
+};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, SearchLocation};
@@ -473,6 +476,7 @@ enum Message {
     NotifyWatcher(WatcherWrapper),
     Open,
     Preview,
+    RequestThumbnails,
     Save(bool),
     ScrollTab(i16),
     SearchActivate,
@@ -483,6 +487,7 @@ enum Message {
     TabMessage(tab::Message),
     TabRescan(Location, Option<Box<Item>>, Vec<Item>, Option<Vec<PathBuf>>),
     TabView(tab::View),
+    Thumbnail(ThumbnailEvent),
     TimeConfigChange(TimeConfig),
     ToggleFoldersFirst,
     ToggleShowHidden,
@@ -559,6 +564,8 @@ struct App {
     search_id: widget::Id,
     tab: Tab,
     key_binds: HashMap<KeyBind, Action>,
+    thumbnail_sender_opt: Option<mpsc::Sender<ThumbnailRequest>>,
+    thumbnail_pending: FxHashSet<PathBuf>,
     watcher_opt: Option<(
         Debouncer<RecommendedWatcher, RecommendedCache>,
         FxHashSet<PathBuf>,
@@ -825,6 +832,22 @@ impl App {
         Task::none()
     }
 
+    fn request_thumbnails(&mut self) {
+        let Some(sender) = &self.thumbnail_sender_opt else {
+            return;
+        };
+        let mut requests = self
+            .tab
+            .thumbnail_requests()
+            .filter(|request| self.thumbnail_pending.insert(request.path.clone()));
+        while let Ok(permit) = sender.try_reserve() {
+            let Some(request) = requests.next() else {
+                break;
+            };
+            permit.send(request);
+        }
+    }
+
     fn update_config(&mut self) -> Task<Message> {
         self.set_show_context(self.flags.config.dialog.show_details);
         let config = self.flags.config.dialog_tab();
@@ -1062,6 +1085,8 @@ impl Application for App {
             search_id: widget::Id::new("Dialog File Search"),
             tab,
             key_binds,
+            thumbnail_sender_opt: None,
+            thumbnail_pending: FxHashSet::default(),
             watcher_opt: None,
             auto_scroll_speed: None,
             type_select_prefix: String::new(),
@@ -1671,6 +1696,9 @@ impl Application for App {
                     config.show_details = !config.show_details;
                 });
             }
+            Message::RequestThumbnails => {
+                self.request_thumbnails();
+            }
             Message::Save(replace) => {
                 if let DialogKind::SaveFile { filename } = &self.flags.kind
                     && !filename.is_empty()
@@ -1798,6 +1826,7 @@ impl Application for App {
                         }
                     }
                 }
+                self.request_thumbnails();
                 return Task::batch(commands);
             }
             Message::TabRescan(location, parent_item_opt, mut items, selection_paths) => {
@@ -1861,9 +1890,14 @@ impl Application for App {
                         self.tab.select_paths(selection_paths);
                     }
 
+                    let thumbnails = Task::done(cosmic::action::app(Message::RequestThumbnails));
+
                     // Reset focus on location change
                     if self.search_get().is_some() {
-                        return widget::text_input::focus(self.search_id.clone());
+                        return Task::batch([
+                            widget::text_input::focus(self.search_id.clone()),
+                            thumbnails,
+                        ]);
                     }
                     if let DialogKind::SaveFile { filename } = &self.flags.kind {
                         return Task::batch([
@@ -1873,15 +1907,30 @@ impl Application for App {
                                 filename,
                                 '.',
                             ),
+                            thumbnails,
                         ]);
                     }
-                    return widget::text_input::focus(self.filename_id.clone());
+                    return Task::batch([
+                        widget::text_input::focus(self.filename_id.clone()),
+                        thumbnails,
+                    ]);
                 }
             }
             Message::TabView(view) => {
                 return self.with_dialog_config(|config| {
                     config.view = view;
                 });
+            }
+            Message::Thumbnail(ThumbnailEvent::Ready(sender)) => {
+                self.thumbnail_sender_opt = Some(sender);
+                self.thumbnail_pending.clear();
+                self.request_thumbnails();
+            }
+            Message::Thumbnail(ThumbnailEvent::Thumbnail(path, thumbnail)) => {
+                self.thumbnail_pending.remove(&path);
+                return self.update(Message::TabMessage(tab::Message::Thumbnail(
+                    path, thumbnail,
+                )));
             }
             Message::TimeConfigChange(time_config) => {
                 self.flags.config.tab.military_time = time_config.military_time;
@@ -2090,6 +2139,7 @@ impl Application for App {
                         ),
                 )
                 .map(Message::TabMessage),
+            thumbnail::subscription(self.tab.thumb_config).map(Message::Thumbnail),
         ];
 
         if let Some(scroll_speed) = self.auto_scroll_speed {

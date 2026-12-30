@@ -1,14 +1,22 @@
+use cosmic::iced::futures::{self, SinkExt};
+use cosmic::iced::{Subscription, stream};
 use cosmic::widget;
 use image::{DynamicImage, ImageReader};
 use mime_guess::mime;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::format_size;
 use crate::item::ItemMetadata;
-use crate::large_image::{exceeds_memory_limit, should_use_tiling};
+use crate::large_image::{exceeds_memory_limit, should_use_dedicated_worker, should_use_tiling};
+use crate::operation::{actively_writing_tick, is_actively_writing_to};
+use crate::tab::THUMBNAIL_SIZE;
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
 
@@ -37,6 +45,125 @@ impl Clone for ItemThumbnail {
                 Self::Text(widget::text_editor::Content::with_text(&content.text()))
             }
         }
+    }
+}
+
+pub struct ThumbnailRequest {
+    pub path: PathBuf,
+    pub metadata: ItemMetadata,
+    pub mime: mime::Mime,
+    pub image_dimensions: Option<(u32, u32)>,
+}
+
+impl ThumbnailRequest {
+    fn generate(self, config: crate::config::ThumbCfg) -> (PathBuf, ItemThumbnail) {
+        let max_jobs = config.jobs.get() as usize;
+        let max_mb = u64::from(config.max_mem_mb.get());
+        let (max_mem_mb, jobs) = match self.image_dimensions {
+            Some((width, height)) if self.mime.type_() == mime::IMAGE => {
+                let (_use_dedicated, eff_mb, eff_jobs) =
+                    should_use_dedicated_worker(width, height, max_mb, max_jobs);
+                (eff_mb, eff_jobs)
+            }
+            _ => (max_mb, max_jobs),
+        };
+        let start = Instant::now();
+        let thumbnail = ItemThumbnail::new(
+            &self.path,
+            self.metadata,
+            self.mime,
+            THUMBNAIL_SIZE,
+            max_mem_mb,
+            jobs,
+            u64::from(config.max_size_mb.get()),
+        );
+        log::debug!(
+            "thumbnailed {} in {:?}",
+            self.path.display(),
+            start.elapsed()
+        );
+        (self.path, thumbnail)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ThumbnailEvent {
+    Ready(mpsc::Sender<ThumbnailRequest>),
+    Thumbnail(PathBuf, ItemThumbnail),
+}
+
+pub fn subscription(config: crate::config::ThumbCfg) -> Subscription<ThumbnailEvent> {
+    Subscription::run_with(config, |config| {
+        let config = *config;
+        let max_jobs = num_cpus::get().min(config.jobs.get() as usize);
+        stream::channel(
+            1,
+            move |mut output: futures::channel::mpsc::Sender<_>| async move {
+                let (sender, mut receiver) = mpsc::channel(max_jobs);
+                if output.send(ThumbnailEvent::Ready(sender)).await.is_err() {
+                    return;
+                }
+
+                let mut queue = VecDeque::<ThumbnailRequest>::new();
+                let mut writing = JoinSet::new();
+                let mut jobs = JoinSet::new();
+
+                loop {
+                    tokio::select! {
+                        Some(request) = receiver.recv(), if queue.is_empty() => {
+                            if is_actively_writing_to(&request.path) {
+                                writing.spawn(async move {
+                                    while is_actively_writing_to(&request.path) {
+                                        actively_writing_tick().await;
+                                    }
+                                    request
+                                });
+                            } else {
+                                queue.push_back(request);
+                            }
+                        }
+                        Some(Ok(request)) = writing.join_next() => queue.push_back(request),
+                        Some(result) = jobs.join_next() => match result {
+                            Ok((path, thumbnail)) => {
+                                let event = ThumbnailEvent::Thumbnail(path, thumbnail);
+                                if output.send(event).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Err(err) => log::error!("thumbnail job failed: {err}"),
+                        },
+                        else => return,
+                    }
+
+                    while jobs.len() < max_jobs
+                        && let Some(request) = queue.pop_front()
+                    {
+                        jobs.spawn_blocking(move || request.generate(config));
+                    }
+                }
+            },
+        )
+    })
+}
+
+const EXTERNAL_THUMBNAILER_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn run_with_timeout(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -323,8 +450,15 @@ impl ItemThumbnail {
             let Some(mut command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
                 continue;
             };
-            match command.status() {
-                Ok(status) => {
+            match run_with_timeout(&mut command, EXTERNAL_THUMBNAILER_TIMEOUT) {
+                Ok(None) => {
+                    log::warn!(
+                        "{thumbnailer:?} for {} did not finish in {:?}, killed it",
+                        path.display(),
+                        EXTERNAL_THUMBNAILER_TIMEOUT
+                    );
+                }
+                Ok(Some(status)) => {
                     if status.success() {
                         match image::ImageReader::open(file.path())
                             .and_then(ImageReader::with_guessed_format)

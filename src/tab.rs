@@ -20,7 +20,7 @@ use cosmic::widget::{self, DndDestination, DndSource, Id, RcElementWrapper, Widg
 use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
 use icu::datetime::{DateTimeFormatter, fieldsets};
-use mime_guess::{Mime, mime};
+use mime_guess::Mime;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,11 +50,9 @@ use crate::dialog::DialogKind;
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
     ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, SearchItem,
-    folder_name, item_from_path, item_from_search_item,
+    ThumbnailRequest, folder_name, item_from_path, item_from_search_item,
 };
-use crate::large_image::{
-    LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
-};
+use crate::large_image::{LargeImageManager, decode_large_image, should_use_tiling};
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
 use crate::operation::{Controller, OperationError};
@@ -70,11 +68,6 @@ const MAX_SEARCH_LATENCY: Duration = Duration::from_millis(20);
 const MAX_SEARCH_RESULTS: usize = 200;
 //TODO: configurable thumbnail size?
 pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
-
-// Thumbnail generation semaphore - limits parallel thumbnail workers
-// Uses 4 workers for balanced throughput and memory usage
-pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::const_new(num_cpus::get().min(4)));
 
 pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptions, bool)>> =
     LazyLock::new(|| {
@@ -4614,21 +4607,53 @@ impl Tab {
         .into()
     }
 
+    fn visible_rect(&self) -> Rectangle {
+        let point = match self.scroll_opt {
+            Some(offset) => Point::new(0.0, offset.y),
+            None => Point::new(0.0, 0.0),
+        };
+        let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
+        Rectangle::new(point, size)
+    }
+
+    pub fn thumbnail_requests(&self) -> impl Iterator<Item = ThumbnailRequest> + '_ {
+        let visible_rect = self.visible_rect();
+        self.items_opt
+            .iter()
+            .flatten()
+            .filter(|item| item.thumbnail_opt.is_none())
+            .filter(move |item| {
+                item.state
+                    .rect_opt
+                    .get()
+                    .is_some_and(|rect| rect.intersects(&visible_rect))
+            })
+            .filter(|item| match item.metadata {
+                ItemMetadata::Path { .. } => true,
+                ItemMetadata::Trash {
+                    size: TrashItemSize::Bytes(_),
+                    ..
+                } => true,
+                #[cfg(feature = "gvfs")]
+                ItemMetadata::GvfsPath { .. } => true,
+                _ => false,
+            })
+            .filter_map(|item| {
+                Some(ThumbnailRequest {
+                    path: item.path_opt()?.clone(),
+                    metadata: item.metadata.clone(),
+                    mime: item.mime.clone(),
+                    image_dimensions: item.image_dimensions,
+                })
+            })
+    }
+
     pub fn subscription(&self, preview: bool) -> Subscription<Message> {
-        //TODO: how many thumbnail loads should be in flight at once?
-        let jobs = self.thumb_config.jobs.get() as usize;
-        let mut subscriptions = Vec::with_capacity(jobs + 3);
+        let mut subscriptions = Vec::with_capacity(3);
 
         if let Some(items) = &self.items_opt {
-            //TODO: move to function
-            let visible_rect = {
-                let point = match self.scroll_opt {
-                    Some(offset) => Point::new(0.0, offset.y),
-                    None => Point::new(0.0, 0.0),
-                };
-                let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-                Rectangle::new(point, size)
-            };
+            #[cfg(feature = "gvfs")]
+            let visible_rect = self.visible_rect();
 
             // Count the children of visible directories in the background. Doing it while
             // scanning costs one directory listing per entry, which stalls remote filesystems.
@@ -4696,152 +4721,6 @@ impl Tab {
                         )
                     },
                 ));
-            }
-
-            for item in items {
-                if item.thumbnail_opt.is_some() {
-                    // Skip items that already have a mime type and thumbnail
-                    continue;
-                }
-
-                match item.state.rect_opt.get() {
-                    Some(rect) => {
-                        if !rect.intersects(&visible_rect) {
-                            // Skip items that are not visible
-                            continue;
-                        }
-                    }
-                    None => {
-                        // Skip items with no determined rect (this should include hidden items)
-                        continue;
-                    }
-                }
-
-                let Some(path) = item.path_opt().cloned() else {
-                    continue;
-                };
-
-                let metadata = item.metadata.clone();
-                let can_thumbnail = match metadata {
-                    ItemMetadata::Path { .. } => true,
-                    ItemMetadata::Trash {
-                        size: TrashItemSize::Bytes(_),
-                        ..
-                    } => true,
-                    #[cfg(feature = "gvfs")]
-                    ItemMetadata::GvfsPath { .. } => true,
-                    _ => false,
-                };
-                if can_thumbnail {
-                    let mime = item.mime.clone();
-                    let max_jobs = jobs;
-                    let max_mb = u64::from(self.thumb_config.max_mem_mb.get());
-                    let max_size = u64::from(self.thumb_config.max_size_mb.get());
-
-                    // Determine effective memory budget based on image size
-                    let (effective_max_mb, effective_jobs) = if mime.type_() == mime::IMAGE {
-                        match item.image_dimensions {
-                            Some((width, height)) => {
-                                let (_use_dedicated, eff_mb, eff_jobs) =
-                                    should_use_dedicated_worker(width, height, max_mb, max_jobs);
-                                (eff_mb, eff_jobs)
-                            }
-                            None => (max_mb, max_jobs),
-                        }
-                    } else {
-                        (max_mb, max_jobs)
-                    };
-
-                    #[derive(Clone)]
-                    struct Wrapper {
-                        path: PathBuf,
-                        metadata: ItemMetadata,
-                        mime: mime::Mime,
-                        effective_max_mb: u64,
-                        effective_jobs: usize,
-                        max_size: u64,
-                    }
-
-                    impl Hash for Wrapper {
-                        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                            self.path.hash(state);
-                        }
-                    }
-
-                    subscriptions.push(Subscription::run_with(
-                        Wrapper {
-                            path: path.clone(),
-                            metadata,
-                            mime,
-                            effective_max_mb,
-                            effective_jobs,
-                            max_size,
-                        },
-                        |wrapper| {
-                            let Wrapper {
-                                path,
-                                metadata,
-                                mime,
-                                effective_max_mb,
-                                effective_jobs,
-                                max_size,
-                            } = wrapper.clone();
-                            stream::channel(
-                                1,
-                                move |mut output: futures::channel::mpsc::Sender<_>| async move {
-                                    while crate::operation::is_actively_writing_to(&path) {
-                                        crate::operation::actively_writing_tick().await;
-                                    }
-
-                                    let message = {
-                                        let path = path.clone();
-
-                                        // Acquire semaphore permit
-                                        let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
-
-                                        tokio::task::spawn_blocking(move || {
-                                            let start = Instant::now();
-                                            let thumbnail = ItemThumbnail::new(
-                                                &path,
-                                                metadata,
-                                                mime,
-                                                THUMBNAIL_SIZE,
-                                                effective_max_mb,
-                                                effective_jobs,
-                                                max_size,
-                                            );
-                                            log::debug!(
-                                                "thumbnailed {} in {:?}",
-                                                path.display(),
-                                                start.elapsed()
-                                            );
-                                            Message::Thumbnail(path, thumbnail)
-                                        })
-                                        .await
-                                        .unwrap()
-                                    };
-
-                                    match output.send(message).await {
-                                        Ok(()) => {}
-                                        Err(err) => {
-                                            log::warn!(
-                                                "failed to send thumbnail for {}: {}",
-                                                path.display(),
-                                                err
-                                            );
-                                        }
-                                    }
-
-                                    std::future::pending().await
-                                },
-                            )
-                        },
-                    ));
-                }
-
-                if subscriptions.len() >= jobs {
-                    break;
-                }
             }
 
             if preview {
