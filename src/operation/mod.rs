@@ -117,7 +117,7 @@ async fn copy_or_move(
             .into_iter()
             .zip(std::iter::repeat(to.as_path()))
             .filter_map(|(from, to)| {
-                if matches!(from.parent(), Some(parent) if parent == to)
+                if matches!(from.parent(), Some(parent) if parent == to || same_file(parent, to))
                     && matches!(method, Method::Copy)
                 {
                     // `from`'s parent is equal to `to` which means we're copying to the same
@@ -372,6 +372,20 @@ fn paths_parent_name(paths: &[PathBuf]) -> Cow<'_, str> {
     }
 
     file_name(parent)
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[derive(Clone, Debug, Default)]

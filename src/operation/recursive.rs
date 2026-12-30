@@ -1,7 +1,7 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path, same_file};
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
@@ -17,7 +17,7 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Instant;
@@ -80,6 +80,33 @@ impl OpResult {
     }
 }
 
+fn is_same(from: &Path, to: &Path) -> bool {
+    from == to || (!to.is_symlink() && same_file(from, to))
+}
+
+fn part_path(to: &Path) -> PathBuf {
+    let mut n = 0u32;
+    loop {
+        let path = to.with_file_name(format!(".cosmic-files-{n}.part"));
+        if path.symlink_metadata().is_err() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+async fn put_in_place(
+    file: Option<compio::fs::File>,
+    from: &Path,
+    to: &Path,
+) -> std::io::Result<()> {
+    if let Some(file) = file {
+        file.sync_all().await?;
+        file.close().await?;
+    }
+    compio::fs::rename(from, to).await
+}
+
 pub struct Context {
     buf: Vec<u8>,
     controller: Controller,
@@ -131,7 +158,7 @@ impl Context {
                 .await
                 .map_err(|s| OperationError::from_state(s, &self.controller))?;
 
-            if from_parent == to_parent {
+            if is_same(&from_parent, &to_parent) {
                 // Skip matching source and destination
                 continue;
             }
@@ -230,6 +257,7 @@ impl Context {
                     op.kind,
                     OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
                 ) && op.to.is_file()
+                    && !is_same(&op.from, &op.to)
             })
             .count();
 
@@ -346,7 +374,6 @@ impl Context {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
-                compio::fs::remove_file(&op.to).await?;
                 Ok(ControlFlow::Continue(op.to.clone()))
             }
             ReplaceResult::KeepBoth => match op.to.parent() {
@@ -426,11 +453,70 @@ impl Op {
             return Ok(OpResult::skip());
         }
 
-        let result = self.run_inner(ctx, progress).await;
+        let result = match self.resolve_conflict(ctx).await {
+            Ok(ControlFlow::Continue(None)) => self.run_inner(ctx, progress).await,
+            Ok(ControlFlow::Continue(Some(to))) => {
+                let result = self.run_inner(ctx, progress).await;
+                self.finish_replace(to, result).await
+            }
+            Ok(ControlFlow::Break(op_result)) => Ok(op_result),
+            Err(err) => Err(err),
+        };
         if result.is_err() {
             self.skipped.cleanup.set(true);
         }
 
+        result
+    }
+
+    async fn resolve_conflict(
+        &mut self,
+        ctx: &mut Context,
+    ) -> Result<ControlFlow<OpResult, Option<PathBuf>>, Box<dyn Error>> {
+        if !matches!(
+            self.kind,
+            OpKind::Copy | OpKind::Move { .. } | OpKind::Symlink { .. }
+        ) || !self.to.is_file()
+        {
+            return Ok(ControlFlow::Continue(None));
+        }
+
+        if is_same(&self.from, &self.to) {
+            self.skipped.normal.set(true);
+            return Ok(ControlFlow::Break(OpResult::skip()));
+        }
+
+        Ok(match ctx.replace(self).await? {
+            ControlFlow::Continue(to) if to == self.to => {
+                self.to = part_path(&to);
+                ControlFlow::Continue(Some(to))
+            }
+            ControlFlow::Continue(to) => {
+                self.to = to;
+                ControlFlow::Continue(None)
+            }
+            ControlFlow::Break(op_result) => ControlFlow::Break(op_result),
+        })
+    }
+
+    async fn finish_replace(
+        &mut self,
+        to: PathBuf,
+        result: Result<OpResult, Box<dyn Error>>,
+    ) -> Result<OpResult, Box<dyn Error>> {
+        let part = std::mem::replace(&mut self.to, to);
+        let result = match result {
+            Ok(mut op_result) => {
+                match put_in_place(op_result.sync_file.take(), &part, &self.to).await {
+                    Ok(()) => Ok(op_result),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if result.is_err() {
+            _ = compio::fs::remove_file(&part).await;
+        }
         result
     }
 
@@ -442,15 +528,6 @@ impl Op {
         match self.kind {
             OpKind::Copy => return self.run_inner_copy(ctx, progress).await,
             OpKind::Move { cross_device_copy } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
-                    match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
-                        }
-                        ControlFlow::Break(flow) => return Ok(flow),
-                    }
-                }
                 // This is atomic and ensures `to` is not created by any other process
                 match compio::fs::hard_link(&self.from, &self.to).await {
                     Ok(()) => {}
@@ -484,15 +561,6 @@ impl Op {
                 compio::fs::remove_dir(&self.from).await?;
             }
             OpKind::Symlink { ref target } => {
-                // Remove `to` if overwriting and it is an existing file
-                if self.to.is_file() {
-                    match ctx.replace(self).await? {
-                        ControlFlow::Continue(to) => {
-                            self.to = to;
-                        }
-                        ControlFlow::Break(flow) => return Ok(flow),
-                    }
-                }
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(target, &self.to)?;
@@ -531,16 +599,6 @@ impl Op {
         ctx: &mut Context,
         mut progress: Progress,
     ) -> Result<OpResult, Box<dyn Error>> {
-        // Remove `to` if overwriting and it is an existing file
-        if self.to.is_file() {
-            match ctx.replace(self).await? {
-                ControlFlow::Continue(to) => {
-                    self.to = to;
-                }
-                ControlFlow::Break(flow) => return Ok(flow),
-            }
-        }
-
         let (from_file_open_result, metadata, to_file_open_result) = cosmic::iced::futures::join!(
             async {
                 compio::fs::OpenOptions::new()
