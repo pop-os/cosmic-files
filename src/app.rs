@@ -4751,13 +4751,18 @@ impl Application for App {
                     {
                         Ok((_parent_item_opt, items)) => {
                             for path in &*recently_trashed {
-                                for item in &items {
-                                    if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path
-                                    {
-                                        paths.push(entry.clone());
-                                    }
-                                }
+                                let newest = items
+                                    .iter()
+                                    .filter_map(|item| match &item.metadata {
+                                        ItemMetadata::Trash { entry, .. }
+                                            if &entry.original_path == path =>
+                                        {
+                                            Some(entry)
+                                        }
+                                        _ => None,
+                                    })
+                                    .max_by_key(|entry| entry.time_deleted);
+                                paths.extend(newest.cloned());
                             }
                         }
                         Err(err) => {
