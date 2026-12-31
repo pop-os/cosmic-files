@@ -480,9 +480,10 @@ impl Op {
             OpKind::Remove => {
                 compio::fs::remove_file(&self.from).await?;
             }
-            OpKind::Rmdir => {
-                compio::fs::remove_dir(&self.from).await?;
-            }
+            OpKind::Rmdir => match compio::fs::remove_dir(&self.from).await {
+                Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                result => result?,
+            },
             OpKind::Symlink { ref target } => {
                 // Remove `to` if overwriting and it is an existing file
                 if self.to.is_file() {
