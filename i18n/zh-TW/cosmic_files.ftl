@@ -239,7 +239,7 @@ grid-view = 網格檢視
 list-view = 列表檢視
 show-hidden-files = 顯示隱藏檔案
 list-directories-first = 目錄優先列出
-menu-settings = 設定...
+menu-settings = 設定…
 menu-about = 關於 COSMIC 檔案...
 
 ## Sort
@@ -273,8 +273,8 @@ removing-from-recents =
     }
 deleting =
     正在刪除 { $items } { $items ->
-        [one] 项目
-       *[other] 项目
+        [one] 項目
+       *[other] 項目
     }從 { trash }（{ $progress }）…
 removed-from-recents =
     已經從 { recents } 中移除 { $items } { $items ->
